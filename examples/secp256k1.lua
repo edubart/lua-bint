@@ -1,7 +1,8 @@
 -- Simple Elliptic Curve Cryptography of secp256k1 for encrypting/decrypting/signing messages
 -- See https://en.bitcoin.it/wiki/Secp256k1
 
-local bint = require 'bint'(768)
+-- Products of two 256 bit numbers must fit, including the sign and a few carry bits
+local bint = require 'bint'(544)
 
 -- Returns modular multiplicative inverse x of a s.t. (a * x) % m == 1
 local function modinv(a, m)
@@ -105,24 +106,44 @@ local function jacobian_add(x, y, z, p)
     return rx, ry, rz
 end
 
--- Multiply point p by scalar n.
-function CurvePoint.__mul(p, n)
-    n = bint(n)
-    assert(not n:isneg() and p._secp256k1, 'invalid params')
-    if p == O then return O end
-    -- double and add, from the highest to the lowest bit
+-- Returns the digits of 2*n, from the lowest to the highest, using -1, 0 and 1 as binary digits.
+-- They are the bits of 3*n minus the bits of n, this way only about 1/3 of the digits are not zero.
+local function signed_digits(n)
+    local a, b, digits = (3 * n):tobase(2), n:tobase(2), {}
+    for i=1,#a do
+        digits[i] = a:byte(-i) - (b:byte(-i) or 48)
+    end
+    return digits
+end
+
+-- Compute p*n + q*m, this is faster than two multiplications because the doublings are shared.
+function CurvePoint.muladd(p, n, q, m)
+    n, m = bint(n), bint(m)
+    assert(not n:isneg() and not m:isneg() and p._secp256k1 and q._secp256k1, 'invalid params')
+    -- handle special case of O*n = O
+    if p == O then n = bint.zero() end
+    if q == O then m = bint.zero() end
+    local ndigits, mdigits = signed_digits(n), signed_digits(m)
+    local ps = {[1] = p, [-1] = CurvePoint{x=p.x, y=P - p.y}}
+    local qs = {[1] = q, [-1] = CurvePoint{x=q.x, y=P - q.y}}
+    -- double and add, from the highest to the lowest digit (the first is always zero, because it is 2*n)
     local x, y, z = bint.one(), bint.one(), bint.zero()
-    for bit in n:tobase(2):gmatch('.') do
+    for i=math.max(#ndigits, #mdigits),2,-1 do
         x, y, z = jacobian_double(x, y, z)
-        if bit == '1' then
-            x, y, z = jacobian_add(x, y, z, p)
-        end
+        local a, b = ps[ndigits[i]], qs[mdigits[i]]
+        if a then x, y, z = jacobian_add(x, y, z, a) end
+        if b then x, y, z = jacobian_add(x, y, z, b) end
     end
     if z:iszero() then return O end
     -- convert back to a curve point, this is the only modular inverse needed
     local zinv = modinv(z, P)
     local zzinv = (zinv * zinv) % P
     return CurvePoint{x=(x * zzinv) % P, y=(y * (zzinv * zinv % P)) % P}
+end
+
+-- Multiply point p by scalar n.
+function CurvePoint.__mul(p, n)
+    return p:muladd(n, O, 0)
 end
 
 -- Checks if a point is on the curve, meaning if y^2 = x^3 + 7 holds true.
@@ -234,7 +255,7 @@ do -- Test message signature using ECDSA (see https://en.wikipedia.org/wiki/Elli
         local s_inv = modinv(s, N)
         local u1 = (hash(message) * s_inv) % N
         local u2 = (r * s_inv) % N
-        local point = G * u1 + public_key * u2
+        local point = G:muladd(u1, public_key, u2)
         return point ~= O and point.x % N == r
     end
 
