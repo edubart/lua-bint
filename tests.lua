@@ -146,6 +146,19 @@ local function test(bits, wordbits)
     assert(bint.eq(bint.fromstring('0'), 0))
     assert(bint.eq(bint.fromstring('-1'), -1))
     assert(bint.eq(bint.fromstring('1234'), 1234))
+    do -- surrounding spaces are ignored, like lua does
+      assert_eq(bint.fromstring(' 1 '), bint(1))
+      assert_eq(bint.fromstring(' \t\n\v\f\r-0xff\r\n'), bint(-0xff))
+      assert_eq(bint.fromstring(' +0b101 '), bint(5))
+      for _,s in ipairs{'', ' ', '-', '1 2', '- 1', '0x 1', '0x', '1\0', '1.0 ', '1e1', '_1'} do
+        assert_eq(bint.fromstring(s), nil)
+      end
+      assert_eq(bint(math.maxinteger) + ' 1 ', bint(math.maxinteger) + 1)
+      assert_eq(' 2 ' * bint(math.maxinteger), bint(math.maxinteger) * 2)
+      assert_eq(bint(7) // ' 2 ', bint(3))
+      assert_eq(bint.parse(' 5 '), bint(5))
+      assert(bint.eq(5, ' 5 ') and bint(5) <= ' 5 ' and bint(5) >= ' 5 ')
+    end
 
     assert(bint.fromle('\x00') == bint.zero())
     assert(bint.fromle('\x01') == bint.one())
@@ -182,6 +195,8 @@ local function test(bits, wordbits)
     assert(bint.tole(0x010203, true) == '\x03\x02\x01')
     assert(bint.tole(-1) == string.rep('\xff', bytes))
     assert(bint.tole(-1, true) == string.rep('\xff', bytes))
+    assert(bint.tole(bint.mininteger(), true) == string.rep('\x00', bytes-1)..'\x80')
+    assert(bint.tole(0x01000200, true) == '\x00\x02\x00\x01')
 
     assert(bint.tobe(0) == string.rep('\x00', bytes))
     assert(bint.tobe(0, true) == '\x00')
@@ -334,9 +349,17 @@ local function test(bits, wordbits)
     assert_eq(bint.frombase('x', 37), nil)
     assert_eq(bint.frombase('', 10), nil)
     assert_eq(bint.frombase('1', 2.5), nil)
-    assert_eq(bint.frombase(' 12'), nil)
-    assert_eq(bint.frombase('12\n'), nil)
-    assert_eq(bint.frombase(' '..('1'):rep(30)), nil)
+    -- surrounding spaces are ignored, for short and long strings
+    assert_eq(bint.frombase(' 12'), bint(12))
+    assert_eq(bint.frombase('12\n'), bint(12))
+    assert_eq(bint.frombase(' \t\n\v\f\r-ff \t\n\v\f\r', 16), bint(-0xff))
+    assert_eq(bint.frombase(' '..('1'):rep(30)), bint.frombase(('1'):rep(30)))
+    assert_eq(bint.frombase((' '):rep(100)..'-7'..(' '):rep(100)), bint(-7))
+    for _,s in ipairs{'1 2', '- 1', ' ', '1\0', '\0001', ' +', '1 -'} do
+      assert_eq(bint.frombase(s), nil)
+      assert_eq(bint.frombase((' '):rep(100)..s), nil)
+      assert_eq(bint.frombase(('1'):rep(100)..s..'!'), nil)
+    end
     assert_eq(bint.frombase(('2'):rep(60), 7.0), bint.frombase(('2'):rep(60), 7))
 
     assert(not pcall(bint.floor, 2.0^64))
@@ -665,11 +688,13 @@ local function test(bits, wordbits)
     assert_eq(bint(1) << bint(bits-1), bint.mininteger())
     assert_eq(bint(8) << bint(-3), bint(1))
 
-    do -- right shift by words, up to all words
+    do -- shift by words, up to all words
       local size = #bint(0)
       assert_eq(bint.mininteger():_shrwords(size-1), bint.mininteger() >> (bits - bits//size))
       assert_eq(bint(-1):_shrwords(size), bint(0))
       assert_eq(bint(-1):_shrwords(size+1), bint(0))
+      assert_eq(bint(-1):_shlwords(size), bint(0))
+      assert_eq(#bint(-1):_shlwords(size+1), size) -- no words are added
     end
   end
 
@@ -1048,4 +1073,18 @@ do -- infinity is not equal to integers that overflow when converted to a float
   local min, max = bint.mininteger(), bint.maxinteger()
   assert(not bint.eq(max, math.huge) and max < math.huge and (math.huge <= max) == false)
   assert(not bint.eq(-math.huge, min) and min > -math.huge and -math.huge < min)
+end
+
+do -- trimming takes linear time, even with a long run of zeros below the highest byte
+  local bint = require 'bint'(1 << 18, 8)
+  local x = bint.mininteger()
+  local start = os.clock()
+  local s = bint.tole(x, true)
+  assert(os.clock() - start < 0.5)
+  assert(#s == (1 << 18) // 8 and bint.fromle(s) == x)
+end
+
+do -- upowmod with more words than the lua stack can hold
+  local bint = require 'bint'(8 * 1000008, 8)
+  assert(bint.upowmod(2, 1, bint.mininteger()) == bint(2))
 end

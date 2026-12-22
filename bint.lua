@@ -257,7 +257,7 @@ end
 
 --- Create a bint from a string of the desired base.
 -- @param s The string to be converted from,
--- must have only alphanumeric and '+-' characters.
+-- must have only alphanumeric and '+-' characters, spaces around the number are ignored.
 -- @param[opt] base Base that the number is represented, defaults to 10.
 -- Must be at least 2 and at most 36.
 -- @return A new bint or nil in case the conversion failed.
@@ -271,11 +271,11 @@ function bint.frombase(s, base)
     return nil
   end
   local step, basepow = getbasestep(base)
-  if #s <= step * (intbits // BINT_WORDBITS) and not s:find('%s') then
+  if #s <= step * (intbits // BINT_WORDBITS) then
     -- string is small, use tonumber (faster)
     return bint_frominteger(tonumber(s, base))
   end
-  local sign, int = s:match('^([+-]?)(%w+)$')
+  local sign, int = s:match('^%s*([+-]?)(%w+)%s*$')
   if not (sign and int) then
     -- invalid integer string representation
     return nil
@@ -303,18 +303,18 @@ local bint_frombase = bint.frombase
 
 --- Create a new bint from a string.
 -- The string can by a decimal number, binary number prefixed with '0b' or hexadecimal number prefixed with '0x'.
--- @param s A string convertible to a bint.
+-- @param s A string convertible to a bint, spaces around the number are ignored.
 -- @return A new bint or nil in case the conversion failed.
 -- @see bint.frombase
 function bint.fromstring(s)
   if type(s) ~= 'string' then
     return nil
   end
-  if s:find('^[+-]?[0-9]+$') then
+  if s:find('^%s*[+-]?[0-9]+%s*$') then
     return bint_frombase(s, 10)
-  elseif s:find('^[+-]?0[xX][0-9a-fA-F]+$') then
+  elseif s:find('^%s*[+-]?0[xX][0-9a-fA-F]+%s*$') then
     return bint_frombase(s:gsub('0[xX]', '', 1), 16)
-  elseif s:find('^[+-]?0[bB][01]+$') then
+  elseif s:find('^%s*[+-]?0[bB][01]+%s*$') then
     return bint_frombase(s:gsub('0[bB]', '', 1), 2)
   end
   return nil
@@ -580,7 +580,7 @@ function bint.tole(x, trim)
   end
   local s = BINT_LEPACKFMT:pack(table_unpack(x))
   if trim then
-    s = s:gsub('\x00+$', '')
+    s = s:reverse():gsub('^\x00+', ''):reverse() -- an unanchored pattern would take quadratic time
     if s == '' then
       s = '\x00'
     end
@@ -763,7 +763,7 @@ function bint:_shlwords(n)
   for i=BINT_SIZE,n+1,-1 do
     self[i] = self[i - n]
   end
-  for i=1,n do
+  for i=1,math_min(n, BINT_SIZE) do
     self[i] = 0
   end
   return self
@@ -1386,7 +1386,7 @@ function bint.upowmod(x, y, m)
       wx[i], wy[i], wm[i] = x[i], y[i], m[i]
     end
     -- the result is less than the modulus, thus its high words are zeros
-    return setmetatable({table_unpack(wide.upowmod(wx, wy, wm), 1, BINT_SIZE)}, bint)
+    return setmetatable(table_move(wide.upowmod(wx, wy, wm), 1, BINT_SIZE, 1, {}), bint)
   end
   x = bint_umod(x, m)
   -- compute exponentiation by squaring, from the highest bit of the exponent
