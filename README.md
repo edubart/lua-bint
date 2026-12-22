@@ -91,6 +91,7 @@ Some interesting examples there:
 * [rsa2048.lua](https://github.com/edubart/lua-bint/blob/master/examples/rsa2048.lua) - simple RSA-2048 example for encrypting/decrypting messages, with fast decryption using the Chinese Remainder Theorem
 * [secp256k1.lua](https://github.com/edubart/lua-bint/blob/master/examples/secp256k1.lua) - simple Secp256k1 elliptic curve example for encrypting/decrypting messages and signing them with ECDSA
 * [secp521r1.lua](https://github.com/edubart/lua-bint/blob/master/examples/secp521r1.lua) - simple Secp521r1 (NIST P-521) elliptic curve example for encrypting/decrypting messages and signing them with ECDSA
+* [risc0.lua](https://github.com/edubart/lua-bint/blob/master/examples/risc0.lua) - verify that a program was executed correctly without executing it, using a real [RISC Zero](https://dev.risczero.com) proof
 
 ## Tests
 

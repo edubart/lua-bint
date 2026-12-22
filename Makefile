@@ -11,6 +11,7 @@ test:
 	$(LUA) examples/rsa2048.lua
 	$(LUA) examples/secp256k1.lua
 	$(LUA) examples/secp521r1.lua
+	$(LUA) examples/risc0.lua
 
 docs:
 	ldoc -d docs -f markdown bint.lua
