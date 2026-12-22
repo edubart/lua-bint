@@ -109,18 +109,20 @@ local function luainteger_bitsize()
   return i
 end
 
+local getmetatable, setmetatable = getmetatable, setmetatable
+local assert, type, tonumber, tostring = assert, type, tonumber, tostring
 local math_type = math.type
 local math_floor = math.floor
 local math_abs = math.abs
 local math_ceil = math.ceil
 local math_modf = math.modf
-local math_mininteger = math.mininteger
 local math_maxinteger = math.maxinteger
+local math_tointeger = math.tointeger
 local math_max = math.max
 local math_min = math.min
 local string_format = string.format
-local table_insert = table.insert
 local table_concat = table.concat
+local table_move = table.move
 local table_unpack = table.unpack
 
 local memo = {}
@@ -166,46 +168,43 @@ local BINT_WORDBITS = wordbits
 local BINT_SIZE = BINT_BITS // BINT_WORDBITS
 local BINT_WORDMAX = (1 << BINT_WORDBITS) - 1
 local BINT_WORDMSB = (1 << (BINT_WORDBITS - 1))
+local BINT_INTSIZE = (intbits + BINT_WORDBITS - 1) // BINT_WORDBITS -- words that hold a lua integer
 local BINT_LEPACKFMT = '<'..('I'..(wordbits // 8)):rep(BINT_SIZE)
 local BINT_MATHMININTEGER, BINT_MATHMAXINTEGER
 local BINT_MININTEGER
 
+-- Create a new bint by copying words, unpacking is faster because it allocates only once,
+-- but the lua stack limits how many words can be unpacked.
+local function bint_fromwords(words)
+  if BINT_SIZE <= 4096 then
+    return setmetatable({table_unpack(words)}, bint)
+  end
+  return setmetatable(table_move(words, 1, BINT_SIZE, 1, {}), bint)
+end
+
+-- Words of the 0 value.
+local ZERO_WORDS = {}
+for i=1,BINT_SIZE do
+  ZERO_WORDS[i] = 0
+end
+
 --- Create a new bint with 0 value.
 function bint.zero()
-  local x = setmetatable({}, bint)
-  for i=1,BINT_SIZE do
-    x[i] = 0
-  end
-  return x
+  return bint_fromwords(ZERO_WORDS)
 end
 local bint_zero = bint.zero
 
 --- Create a new bint with 1 value.
 function bint.one()
-  local x = setmetatable({}, bint)
+  local x = bint_zero()
   x[1] = 1
-  for i=2,BINT_SIZE do
-    x[i] = 0
-  end
   return x
 end
 local bint_one = bint.one
 
 -- Convert a value to a lua integer without losing precision.
 local function tointeger(x)
-  x = tonumber(x)
-  local ty = math_type(x)
-  if ty == 'float' then
-    local floorx = math_floor(x)
-    if floorx == x then
-      x = floorx
-      ty = math_type(x)
-    end
-  end
-  if ty == 'integer' then
-    return x
-  end
-  return nil
+  return math_tointeger(tonumber(x))
 end
 
 --- Create a bint from an unsigned integer.
@@ -216,13 +215,8 @@ end
 function bint.fromuinteger(x)
   x = tointeger(x)
   if x then
-    if x == 1 then
-      return bint_one()
-    elseif x == 0 then
-      return bint_zero()
-    end
-    local n = setmetatable({}, bint)
-    for i=1,BINT_SIZE do
+    local n = bint_zero()
+    for i=1,BINT_INTSIZE do
       n[i] = x & BINT_WORDMAX
       x = x >> BINT_WORDBITS
     end
@@ -239,23 +233,10 @@ local bint_fromuinteger = bint.fromuinteger
 function bint.frominteger(x)
   x = tointeger(x)
   if x then
-    if x == 1 then
-      return bint_one()
-    elseif x == 0 then
-      return bint_zero()
-    end
-    local neg = false
-    if x < 0 then
-      x = math_abs(x)
-      neg = true
-    end
-    local n = setmetatable({}, bint)
-    for i=1,BINT_SIZE do
+    local n = bint_zero()
+    for i=1,x < 0 and BINT_SIZE or BINT_INTSIZE do
       n[i] = x & BINT_WORDMAX
-      x = x >> BINT_WORDBITS
-    end
-    if neg then
-      n:_unm()
+      x = x // (BINT_WORDMAX + 1) -- shift right preserving the sign
     end
     return n
   end
@@ -263,33 +244,15 @@ function bint.frominteger(x)
 end
 local bint_frominteger = bint.frominteger
 
-local basesteps = {}
-
--- Compute the read step for frombase function
+-- Compute an amount of digits of a base that always fits in a word, and the base raised to that amount.
 local function getbasestep(base)
-  local step = basesteps[base]
-  if step then
-    return step
-  end
-  step = 0
-  local dmax = 1
-  local limit = math_maxinteger // base
+  local step, basepow = 0, 1
+  local limit = (BINT_WORDMSB - 1) // base
   repeat
     step = step + 1
-    dmax = dmax * base
-  until dmax >= limit
-  basesteps[base] = step
-  return step
-end
-
--- Compute power with lua integers.
-local function ipow(y, x, n)
-  if n == 1 then
-    return y * x
-  elseif n & 1 == 0 then --even
-    return ipow(y, x * x, n // 2)
-  end
-  return ipow(x * y, x * x, (n-1) // 2)
+    basepow = basepow * base
+  until basepow >= limit
+  return step, basepow
 end
 
 --- Create a bint from a string of the desired base.
@@ -307,8 +270,8 @@ function bint.frombase(s, base)
     -- number base is too large
     return nil
   end
-  local step = getbasestep(base)
-  if #s < step and not s:find('%s') then
+  local step, basepow = getbasestep(base)
+  if #s <= step * (intbits // BINT_WORDBITS) and not s:find('%s') then
     -- string is small, use tonumber (faster)
     return bint_frominteger(tonumber(s, base))
   end
@@ -318,18 +281,17 @@ function bint.frombase(s, base)
     return nil
   end
   local n = bint_zero()
-  for i=1,#int,step do
-    local part = int:sub(i,i+step-1)
-    local d = tonumber(part, base)
-    if not d then
+  for i=(#int - 1) % step + 1,#int,step do -- only the first part may have fewer digits
+    local carry = tonumber(int:sub(math_max(i-step+1, 1), i), base)
+    if not carry then
       -- invalid integer string representation
       return nil
     end
-    if i > 1 then
-      n = n * ipow(1, base, #part)
-    end
-    if d ~= 0 then
-      n:_add(d)
+    -- multiply by the base power and add the digits, each part read makes n at most one word longer
+    for j=1,math_min((i - 1) // step + 1, BINT_SIZE) do
+      carry = carry + n[j] * basepow
+      n[j] = carry & BINT_WORDMAX
+      carry = carry >> BINT_WORDBITS
     end
   end
   if sign == '-' then
@@ -368,9 +330,7 @@ function bint.fromle(buffer)
   if BINT_WORDBITS % 8 ~= 0 then -- words are not made of whole bytes, convert using 8 bit words
     return bint_frombase(newmodule(BINT_BITS, 8).fromle(buffer):tobase(16), 16)
   end
-  if #buffer > BINT_BYTES then -- trim extra bytes from the right
-    buffer = buffer:sub(1, BINT_BYTES)
-  elseif #buffer < BINT_BYTES then -- add missing bytes to the right
+  if #buffer < BINT_BYTES then -- add missing bytes to the right, extra bytes are ignored by unpack
     buffer = buffer..('\x00'):rep(BINT_BYTES - #buffer)
   end
   local x = setmetatable({BINT_LEPACKFMT:unpack(buffer)}, bint)
@@ -387,9 +347,7 @@ function bint.frombe(buffer)
   if BINT_WORDBITS % 8 ~= 0 then -- words are not made of whole bytes, convert using 8 bit words
     return bint_frombase(newmodule(BINT_BITS, 8).frombe(buffer):tobase(16), 16)
   end
-  if #buffer > BINT_BYTES then -- trim extra bytes from the left
-    buffer = buffer:sub(-BINT_BYTES, #buffer)
-  elseif #buffer < BINT_BYTES then -- add missing bytes to the left
+  if #buffer < BINT_BYTES then -- add missing bytes to the left, extra bytes are ignored by unpack
     buffer = ('\x00'):rep(BINT_BYTES - #buffer)..buffer
   end
   local x = setmetatable({BINT_LEPACKFMT:unpack(buffer:reverse())}, bint)
@@ -415,11 +373,7 @@ function bint.new(x)
     return x
   end
   -- return a clone
-  local n = setmetatable({}, bint)
-  for i=1,BINT_SIZE do
-    n[i] = x[i]
-  end
-  return n
+  return bint_fromwords(x)
 end
 local bint_new = bint.new
 
@@ -436,11 +390,7 @@ function bint.tobint(x, clone)
       return x
     end
     -- return a clone
-    local n = setmetatable({}, bint)
-    for i=1,BINT_SIZE do
-      n[i] = x[i]
-    end
-    return n
+    return bint_fromwords(x)
   end
   local ty = type(x)
   if ty == 'number' then
@@ -479,37 +429,23 @@ local bint_parse = bint.parse
 function bint.touinteger(x)
   if getmetatable(x) == bint then
     local n = 0
-    for i=1,BINT_SIZE do
-      n = n | (x[i] << (BINT_WORDBITS * (i - 1)))
+    for i=BINT_INTSIZE,1,-1 do
+      n = (n << BINT_WORDBITS) | x[i]
     end
     return n
   end
   return tointeger(x)
 end
+local bint_touinteger = bint.touinteger
 
 --- Convert a bint to a signed integer.
--- It works by taking absolute values then applying the sign bit in case needed.
 -- Note that lua cannot represent values larger than 64 bits,
 -- in that case integer values wrap around.
 -- @param x A bint or value to be converted into a signed integer.
 -- @return An integer or nil in case the input cannot be represented by an integer.
 -- @see bint.touinteger
 function bint.tointeger(x)
-  if getmetatable(x) == bint then
-    local n = 0
-    local neg = x:isneg()
-    if neg then
-      x = -x
-    end
-    for i=1,BINT_SIZE do
-      n = n | (x[i] << (BINT_WORDBITS * (i - 1)))
-    end
-    if neg then
-      n = -n
-    end
-    return n
-  end
-  return tointeger(x)
+  return bint_touinteger(x) -- lua integers also use two's complement, thus the bits are the same
 end
 local bint_tointeger = bint.tointeger
 
@@ -528,7 +464,7 @@ local function bint_assert_tointeger(x, wrap)
     end
     return neg and -n or n
   end
-  x = bint_tointeger(x)
+  x = tointeger(x)
   if not x then
     error('value has no integer representation')
   end
@@ -544,7 +480,7 @@ end
 function bint.tonumber(x)
   if getmetatable(x) == bint then
     if x <= BINT_MATHMAXINTEGER and x >= BINT_MATHMININTEGER then
-      return x:tointeger()
+      return bint_tointeger(x)
     end
     return tonumber(tostring(x))
   end
@@ -587,64 +523,49 @@ function bint.tobase(x, base, unsigned)
   if (base == 10 and not unsigned) or (base == 16 and unsigned and not isxneg) then
     if x <= BINT_MATHMAXINTEGER and x >= BINT_MATHMININTEGER then
       -- integer is small, use tostring or string.format (faster)
-      local n = x:tointeger()
-      if base == 10 then
-        return tostring(n)
-      elseif unsigned then
-        return string_format('%x', n)
-      end
+      local n = bint_tointeger(x)
+      return base == 10 and tostring(n) or string_format('%x', n)
     end
   end
   local ss = {}
   local neg = not unsigned and isxneg
   x = neg and x:abs() or bint_new(x)
-  local xiszero = x:iszero()
-  if xiszero then
+  if x:iszero() then
     return '0'
   end
-  -- calculate basepow
-  local step = 0
-  local basepow = 1
-  local limit = (BINT_WORDMSB - 1) // base
-  repeat
-    step = step + 1
-    basepow = basepow * base
-  until basepow >= limit
+  local step, basepow = getbasestep(base)
   -- serialize base digits
   local size = BINT_SIZE
-  local xd, carry, d
   repeat
     -- single word division
-    carry = 0
-    xiszero = true
+    local carry = 0
     for i=size,1,-1 do
-      carry = carry | x[i]
-      d, xd = carry // basepow, carry % basepow
-      if xiszero and d ~= 0 then
-        size = i
-        xiszero = false
-      end
-      x[i] = d
-      carry = xd << BINT_WORDBITS
+      carry = (carry << BINT_WORDBITS) | x[i]
+      x[i] = carry // basepow
+      carry = carry % basepow
+    end
+    -- skip leading zeros
+    while size > 0 and x[size] == 0 do
+      size = size - 1
     end
     -- digit division
     for _=1,step do
-      xd, d = xd // base, xd % base
-      if xiszero and xd == 0 and d == 0 then
+      if size == 0 and carry == 0 then
         -- stop on leading zeros
         break
       end
-      table_insert(ss, BASE_LETTERS[d])
+      ss[#ss+1] = BASE_LETTERS[carry % base]
+      carry = carry // base
     end
-  until xiszero
+  until size == 0
   if neg then
-    table_insert(ss, '-')
+    ss[#ss+1] = '-'
   end
   return table_concat(ss):reverse() -- digits were serialized from right to left
 end
 
 local function bint_assert_convert(x)
-  return assert(tobint(x), 'value has no integer representation')
+  return getmetatable(x) == bint and x or assert(tobint(x), 'value has no integer representation')
 end
 
 --- Convert a bint to a buffer of little-endian bytes.
@@ -802,7 +723,7 @@ end
 
 --- Create a new bint with the maximum possible integer value.
 function bint.maxinteger()
-  local x = setmetatable({}, bint)
+  local x = bint_zero()
   for i=1,BINT_SIZE-1 do
     x[i] = BINT_WORDMAX
   end
@@ -812,10 +733,7 @@ end
 
 --- Create a new bint with the minimum possible integer value.
 function bint.mininteger()
-  local x = setmetatable({}, bint)
-  for i=1,BINT_SIZE-1 do
-    x[i] = 0
-  end
+  local x = bint_zero()
   x[BINT_SIZE] = BINT_WORDMSB
   return x
 end
@@ -871,10 +789,9 @@ end
 --- Increment a bint by one (in-place).
 function bint:_inc()
   for i=1,BINT_SIZE do
-    local tmp = self[i]
-    local v = (tmp + 1) & BINT_WORDMAX
+    local v = (self[i] + 1) & BINT_WORDMAX
     self[i] = v
-    if v > tmp then
+    if v ~= 0 then -- no carry
       break
     end
   end
@@ -894,10 +811,9 @@ end
 --- Decrement a bint by one (in-place).
 function bint:_dec()
   for i=1,BINT_SIZE do
-    local tmp = self[i]
-    local v = (tmp - 1) & BINT_WORDMAX
+    local v = (self[i] - 1) & BINT_WORDMAX
     self[i] = v
-    if v <= tmp then
+    if v ~= BINT_WORDMAX then -- no borrow
       break
     end
   end
@@ -971,10 +887,14 @@ function bint.bwrap(x, y)
   x, y = bint_assert_convert(x), bint_assert_tointeger(y)
   if y <= 0 then
     return bint_zero()
-  elseif y < BINT_BITS then
-    return x & (bint_one() << y):_dec()
   end
-  return bint_new(x)
+  x = bint_new(x)
+  -- mask the word at the wrapping bit, then clear all words above it
+  local last = y // BINT_WORDBITS + 1
+  for i=last,BINT_SIZE do
+    x[i] = i == last and x[i] & ((1 << (y % BINT_WORDBITS)) - 1) or 0
+  end
+  return x
 end
 
 --- Rotate left integer x by y bits considering bints.
@@ -982,7 +902,7 @@ end
 -- @param y Number of bits to rotate.
 function bint.brol(x, y)
   x, y = bint_assert_convert(x), bint_assert_tointeger(y, true) % BINT_BITS
-  return (x << y) | (x >> (BINT_BITS - y))
+  return (x << y):_bor(x >> (BINT_BITS - y))
 end
 
 --- Rotate right integer x by y bits considering bints.
@@ -990,7 +910,7 @@ end
 -- @param y Number of bits to rotate.
 function bint.bror(x, y)
   x, y = bint_assert_convert(x), bint_assert_tointeger(y, true) % BINT_BITS
-  return (x >> y) | (x << (BINT_BITS - y))
+  return (x >> y):_bor(x << (BINT_BITS - y))
 end
 
 --- Truncate a number to a bint.
@@ -1000,15 +920,7 @@ end
 function bint.trunc(x)
   if getmetatable(x) ~= bint then
     x = tonumber(x)
-    if x then
-      local ty = math_type(x)
-      if ty == 'float' then
-        -- truncate to integer
-        x = math_modf(x)
-      end
-      return bint_frominteger(x)
-    end
-    return nil
+    return x and bint_frominteger((math_modf(x)))
   end
   return bint_new(x)
 end
@@ -1057,7 +969,7 @@ end
 function bint.__add(x, y)
   local ix, iy = tobint(x), tobint(y)
   if ix and iy then
-    local z = setmetatable({}, bint)
+    local z = bint_zero()
     local carry = 0
     for i=1,BINT_SIZE do
       local tmp = ix[i] + iy[i] + carry
@@ -1075,11 +987,10 @@ end
 function bint:_sub(y)
   y = bint_assert_convert(y)
   local borrow = 0
-  local wordmaxp1 = BINT_WORDMAX + 1
   for i=1,BINT_SIZE do
-    local res = self[i] + wordmaxp1 - y[i] - borrow
+    local res = self[i] - y[i] - borrow
     self[i] = res & BINT_WORDMAX
-    borrow = (res >> BINT_WORDBITS) ~ 1
+    borrow = (res >> BINT_WORDBITS) & 1
   end
   return self
 end
@@ -1090,17 +1001,26 @@ end
 function bint.__sub(x, y)
   local ix, iy = tobint(x), tobint(y)
   if ix and iy then
-    local z = setmetatable({}, bint)
+    local z = bint_zero()
     local borrow = 0
-    local wordmaxp1 = BINT_WORDMAX + 1
     for i=1,BINT_SIZE do
-      local res = ix[i] + wordmaxp1 - iy[i] - borrow
+      local res = ix[i] - iy[i] - borrow
       z[i] = res & BINT_WORDMAX
-      borrow = (res >> BINT_WORDBITS) ~ 1
+      borrow = (res >> BINT_WORDBITS) & 1
     end
     return z
   end
   return bint_tonumber(x) - bint_tonumber(y)
+end
+
+-- Count the words of a bint ignoring the high ones that are zero, at least one is counted.
+local function getsize(x)
+  for i=BINT_SIZE,2,-1 do
+    if x[i] ~= 0 then
+      return i
+    end
+  end
+  return 1
 end
 
 --- Multiply two numbers considering bints.
@@ -1110,26 +1030,24 @@ function bint.__mul(x, y)
   local ix, iy = tobint(x), tobint(y)
   if ix and iy then
     local z = bint_zero()
-    local sizep1 = BINT_SIZE+1
-    local s = sizep1
-    local e = 0
-    for i=1,BINT_SIZE do
-      if ix[i] ~= 0 or iy[i] ~= 0 then
-        e = math_max(e, i)
-        s = math_min(s, i)
-      end
+    local xsize, ysize = getsize(ix), getsize(iy)
+    if ysize == 1 then -- swap, because one long row is faster than many short ones
+      ix, iy, xsize, ysize = iy, ix, 1, xsize
     end
-    for i=s,e do
-      for j=s,math_min(sizep1-i,e) do
-        local a = ix[i] * iy[j]
-        if a ~= 0 then
-          local carry = 0
-          for k=i+j-1,BINT_SIZE do
-            local tmp = z[k] + (a & BINT_WORDMAX) + carry
-            carry = tmp >> BINT_WORDBITS
-            z[k] = tmp & BINT_WORDMAX
-            a = a >> BINT_WORDBITS
-          end
+    local ystart = 1
+    while ystart < ysize and iy[ystart] == 0 do -- skip zeros in the low words
+      ystart = ystart + 1
+    end
+    local wordmax, nbits = BINT_WORDMAX, BINT_WORDBITS -- locals are faster than upvalues
+    for j=0,xsize-1 do
+      local a = ix[j+1]
+      if a ~= 0 then
+        -- the sum fits in an unsigned lua integer, (2^n-1)^2 + 2*(2^n-1) = 2^(2n)-1 for n bit words
+        local carry = 0
+        for i=j+ystart,math_min(j+ysize+1, BINT_SIZE) do
+          carry = carry + a * iy[i-j] + z[i]
+          z[i] = carry & wordmax
+          carry = carry >> nbits
         end
       end
     end
@@ -1156,7 +1074,7 @@ end
 -- Convert a float to a bint when it can represent the exact same value.
 local function bint_fromfloat(x)
   if math_type(x) == 'float' and x % 1 == 0 and x >= -2.0^(BINT_BITS-1) and x < 2.0^(BINT_BITS-1) then
-    local n, ax = setmetatable({}, bint), math_abs(x)
+    local n, ax = bint_zero(), math_abs(x)
     for i=1,BINT_SIZE do
       n[i] = ax % (BINT_WORDMAX + 1) | 0
       ax = ax // (BINT_WORDMAX + 1)
@@ -1171,14 +1089,14 @@ end
 -- This is not true for strings, their values may be rounded when converted to a float.
 local function bint_tocomparable(x, y)
   if getmetatable(x) == bint and type(y) ~= 'string' then
-    local n = 0.0
+    local n, neg = 0.0, bint_isneg(x)
     if y > -2.0^(BINT_BITS-1) and y < 2.0^(BINT_BITS-1) then
-      local ax = x:abs()
+      x = neg and -x or x
       for i=BINT_SIZE,1,-1 do
-        n = n * (BINT_WORDMAX + 1) + ax[i]
+        n = n * (BINT_WORDMAX + 1) + x[i]
       end
     end
-    return x:isneg() and -n or n
+    return neg and -n or n
   end
   return bint_tonumber(x)
 end
@@ -1195,31 +1113,10 @@ function bint.eq(x, y)
 end
 local bint_eq = bint.eq
 
-local function findleftbit(x)
-  for i=BINT_SIZE,1,-1 do
-    local v = x[i]
-    if v ~= 0 then
-      local j = 0
-      repeat
-        v = v >> 1
-        j = j + 1
-      until v == 0
-      return (i-1)*BINT_WORDBITS + j - 1, i
-    end
-  end
-end
-
--- Single word division modulus
-local function sudivmod(nume, deno)
-  local rema
-  local carry = 0
-  for i=BINT_SIZE,1,-1 do
-    carry = carry | nume[i]
-    nume[i] = carry // deno
-    rema = carry % deno
-    carry = rema << BINT_WORDBITS
-  end
-  return rema
+-- Read the bits of a bint from bit s of word i onwards as a lua integer, they must fit in two words.
+-- Note that s can be one more than the word bits, lua shifts by negative amounts to the other side.
+local function getbits(x, i, s)
+  return (x[i] or 0) >> s | (x[i+1] or 0) << (BINT_WORDBITS - s) | (x[i+2] or 0) << (2*BINT_WORDBITS - s)
 end
 
 --- Perform unsigned division and modulo operation between two integers considering bints.
@@ -1234,81 +1131,58 @@ end
 function bint.udivmod(x, y)
   local nume = bint_new(x)
   local deno = bint_assert_convert(y)
-  -- compute if high bits of denominator are all zeros
-  local ishighzero = true
-  for i=2,BINT_SIZE do
-    if deno[i] ~= 0 then
-      ishighzero = false
-      break
+  local numesize, denosize = getsize(nume), getsize(deno)
+  local top = deno[denosize]
+  if denosize == 1 and top < BINT_WORDMSB then
+    -- can do single word division (optimization)
+    assert(top ~= 0, 'attempt to divide by zero')
+    local rema = 0
+    for i=numesize,1,-1 do
+      local carry = (rema << BINT_WORDBITS) | nume[i]
+      nume[i] = carry // top
+      rema = carry % top
     end
+    return nume, bint_fromuinteger(rema)
   end
-  if ishighzero then
-    -- try to divide by a single word (optimization)
-    local low = deno[1]
-    assert(low ~= 0, 'attempt to divide by zero')
-    if low == 1 then
-      -- denominator is one
-      return nume, bint_zero()
-    elseif low <= (BINT_WORDMSB - 1) then
-      -- can do single word division
-      local rema = sudivmod(nume, low)
-      return nume, bint_fromuinteger(rema)
-    end
+  -- find by how much to shift words so the leading bits of the denominator are one bit short of two words
+  local shift = BINT_WORDBITS + 1
+  while top < BINT_WORDMSB do
+    top, shift = top << 1, shift - 1
   end
-  if nume:ult(deno) then
-    -- denominator is greater than numerator
-    return bint_zero(), nume
-  end
-  -- align leftmost digits in numerator and denominator
-  local denolbit = findleftbit(deno)
-  local numelbit, numesize = findleftbit(nume)
-  local bit = numelbit - denolbit
-  deno = deno << bit
-  local wordmaxp1 = BINT_WORDMAX + 1
-  local wordbitsm1 = BINT_WORDBITS - 1
-  local denosize = numesize
+  -- round the leading bits up to a single word (high), and keep by how much they were increased (frac),
+  -- in units of 1/2^wordbits and rounded down, this way quotients are never overestimated
+  local lead = getbits(deno, denosize - 2, shift)
+  local high, frac = (lead >> BINT_WORDBITS) + 1, BINT_WORDMAX - (lead & BINT_WORDMAX)
   local quot = bint_zero()
-  while bit >= 0 do
-    -- compute denominator <= numerator
-    local le = true
-    local size = math_max(numesize, denosize)
-    for i=size,1,-1 do
-      local a, b = deno[i], nume[i]
-      if a ~= b then
-        le = a < b
-        break
+  local wordmax, nbits = BINT_WORDMAX, BINT_WORDBITS -- locals are faster than upvalues
+  -- compute one word of the quotient at a time, from the left
+  for j=numesize-denosize,0,-1 do
+    local last = math_min(denosize + j + 1, numesize)
+    -- estimate the quotient word, then refine it with what was lost by the rounding
+    local n = getbits(nume, denosize + j - 1, shift)
+    local q = n // high
+    q = q + (n % high + ((q * frac) >> BINT_WORDBITS)) // high
+    repeat
+      if q > 0 then
+        -- subtract q times the denominator, adding its complement so there are no negative numbers
+        local carry = q
+        for i=j+1,last do
+          carry = carry + nume[i] + q * (wordmax - deno[i-j])
+          nume[i] = carry & wordmax
+          carry = carry >> nbits
+        end
+        quot[j+1] = quot[j+1] + q
       end
-    end
-    -- if the portion of the numerator above the denominator is greater or equal than to the denominator
-    if le then
-      -- subtract denominator from the portion of the numerator
-      local borrow = 0
-      for i=1,size do
-        local res = nume[i] + wordmaxp1 - deno[i] - borrow
-        nume[i] = res & BINT_WORDMAX
-        borrow = (res >> BINT_WORDBITS) ~ 1
+      -- subtract once more in the rare case the estimate was one less than the exact word
+      q = 1
+      for i=last,j+1,-1 do
+        local a, b = nume[i], deno[i-j]
+        if a ~= b then
+          q = a > b and 1 or 0
+          break
+        end
       end
-      -- concatenate 1 to the right bit of the quotient
-      local i = (bit // BINT_WORDBITS) + 1
-      quot[i] = quot[i] | (1 << (bit % BINT_WORDBITS))
-    end
-    -- shift right the denominator in one bit
-    for i=1,denosize-1 do
-      deno[i] = ((deno[i] >> 1) | (deno[i+1] << wordbitsm1)) & BINT_WORDMAX
-    end
-    local lastdenoword = deno[denosize] >> 1
-    deno[denosize] = lastdenoword
-    -- recalculate denominator size (optimization)
-    if lastdenoword == 0 then
-      while deno[denosize] == 0 do
-        denosize = denosize - 1
-      end
-      if denosize == 0 then
-        break
-      end
-    end
-    -- decrement current set bit for the quotient
-    bit = bit - 1
+    until q == 0
   end
   -- the remaining numerator is the remainder
   return quot, nume
@@ -1404,28 +1278,17 @@ function bint.idivmod(x, y)
   if ix and iy then
     local isnumeneg = ix[BINT_SIZE] & BINT_WORDMSB ~= 0
     local isdenoneg = iy[BINT_SIZE] & BINT_WORDMSB ~= 0
+    local quot, rema = bint_udivmod(isnumeneg and -ix or ix, isdenoneg and -iy or iy)
     if isnumeneg then
-      ix = -ix
+      rema:_unm()
     end
-    if isdenoneg then
-      iy = -iy
-    end
-    local quot, rema = bint_udivmod(ix, iy)
     if isnumeneg ~= isdenoneg then
       quot:_unm()
       -- round quotient towards minus infinity
       if not rema:iszero() then
         quot:_dec()
-        -- adjust the remainder
-        if isnumeneg and not isdenoneg then
-          rema:_unm():_add(iy)
-        elseif isdenoneg and not isnumeneg then
-          rema:_sub(iy)
-        end
+        rema:_add(iy)
       end
-    elseif isnumeneg then
-      -- adjust the remainder
-      rema:_unm()
     end
     return quot, rema
   end
@@ -1446,13 +1309,7 @@ function bint.__idiv(x, y)
   if ix and iy then
     local isnumeneg = ix[BINT_SIZE] & BINT_WORDMSB ~= 0
     local isdenoneg = iy[BINT_SIZE] & BINT_WORDMSB ~= 0
-    if isnumeneg then
-      ix = -ix
-    end
-    if isdenoneg then
-      iy = -iy
-    end
-    local quot, rema = bint_udivmod(ix, iy)
+    local quot, rema = bint_udivmod(isnumeneg and -ix or ix, isdenoneg and -iy or iy)
     if isnumeneg ~= isdenoneg then
       quot:_unm()
       -- round quotient towards minus infinity
@@ -1496,24 +1353,15 @@ end
 -- @see bint.upowmod
 function bint.ipow(x, y)
   x, y = bint_new(x),  bint_new(y)
-  if y:iszero() then
-    return bint_one()
-  elseif y:isone() then
-    return x
-  end
-  -- compute exponentiation by squaring
-  local z = bint_one()
-  repeat
-    if y:iseven() then
-      x = x * x
-      y:_shrone()
-    else
-      z = x * z
-      x = x * x
-      y:_dec():_shrone()
+  -- compute exponentiation by squaring, from the highest bit of the exponent
+  local z -- nil means one
+  for i=getsize(y)*BINT_WORDBITS-1,0,-1 do
+    z = z and z * z
+    if (y[i // BINT_WORDBITS + 1] >> (i % BINT_WORDBITS)) & 1 == 1 then
+      z = z and z * x or x
     end
-  until y:isone()
-  return x * z
+  end
+  return z or bint_one()
 end
 
 --- Perform integer power between two unsigned integers over a modulus considering bints.
@@ -1540,18 +1388,16 @@ function bint.upowmod(x, y, m)
     -- the result is less than the modulus, thus its high words are zeros
     return setmetatable({table_unpack(wide.upowmod(wx, wy, wm), 1, BINT_SIZE)}, bint)
   end
-  local z = bint_one()
   x = bint_umod(x, m)
-  while true do
-    if y:isodd() then
-      z = bint_umod(z*x, m)
+  -- compute exponentiation by squaring, from the highest bit of the exponent
+  local z -- nil means one
+  for i=getsize(y)*BINT_WORDBITS-1,0,-1 do
+    z = z and bint_umod(z * z, m)
+    if (y[i // BINT_WORDBITS + 1] >> (i % BINT_WORDBITS)) & 1 == 1 then
+      z = z and bint_umod(z * x, m) or x
     end
-    y:_shrone()
-    if y:iszero() then
-      return z
-    end
-    x = bint_umod(x*x, m)
   end
+  return z or bint_one()
 end
 
 --- Perform numeric power between two numbers considering bints.
@@ -1571,7 +1417,7 @@ end
 -- @raise Asserts in case inputs are not convertible to integers.
 function bint.__shl(x, y)
   x, y = bint_new(x), bint_assert_tointeger(y)
-  if y == math_mininteger or math_abs(y) >= BINT_BITS then
+  if y <= -BINT_BITS or y >= BINT_BITS then
     return bint_zero()
   end
   if y < 0 then
@@ -1599,7 +1445,7 @@ end
 -- @raise Asserts in case inputs are not convertible to integers.
 function bint.__shr(x, y)
   x, y = bint_new(x), bint_assert_tointeger(y)
-  if y == math_mininteger or math_abs(y) >= BINT_BITS then
+  if y <= -BINT_BITS or y >= BINT_BITS then
     return bint_zero()
   end
   if y < 0 then
@@ -1680,7 +1526,7 @@ end
 --- Bitwise NOT a bint (in-place).
 function bint:_bnot()
   for i=1,BINT_SIZE do
-    self[i] = (~self[i]) & BINT_WORDMAX
+    self[i] = self[i] ~ BINT_WORDMAX
   end
   return self
 end
@@ -1688,9 +1534,9 @@ end
 --- Bitwise NOT a bint.
 -- @param x A bint to perform bitwise NOT.
 function bint.__bnot(x)
-  local y = setmetatable({}, bint)
+  local y = bint_zero()
   for i=1,BINT_SIZE do
-    y[i] = (~x[i]) & BINT_WORDMAX
+    y[i] = x[i] ~ BINT_WORDMAX
   end
   return y
 end
@@ -1745,18 +1591,18 @@ end
 function bint.__lt(x, y)
   local ix, iy = tobint(x) or bint_fromfloat(x), tobint(y) or bint_fromfloat(y)
   if ix and iy then
-    local xneg = ix[BINT_SIZE] & BINT_WORDMSB ~= 0
-    local yneg = iy[BINT_SIZE] & BINT_WORDMSB ~= 0
-    if xneg == yneg then
-      for i=BINT_SIZE,1,-1 do
-        local a, b = ix[i], iy[i]
-        if a ~= b then
-          return a < b
-        end
-      end
-      return false
+    -- flip the sign bits, so negatives order before positives
+    local xhigh, yhigh = ix[BINT_SIZE] ~ BINT_WORDMSB, iy[BINT_SIZE] ~ BINT_WORDMSB
+    if xhigh ~= yhigh then
+      return xhigh < yhigh
     end
-    return xneg and not yneg
+    for i=BINT_SIZE-1,1,-1 do
+      local a, b = ix[i], iy[i]
+      if a ~= b then
+        return a < b
+      end
+    end
+    return false
   end
   return bint_tocomparable(ix or x, y) < bint_tocomparable(iy or y, x)
 end
@@ -1768,18 +1614,18 @@ end
 function bint.__le(x, y)
   local ix, iy = tobint(x) or bint_fromfloat(x), tobint(y) or bint_fromfloat(y)
   if ix and iy then
-    local xneg = ix[BINT_SIZE] & BINT_WORDMSB ~= 0
-    local yneg = iy[BINT_SIZE] & BINT_WORDMSB ~= 0
-    if xneg == yneg then
-      for i=BINT_SIZE,1,-1 do
-        local a, b = ix[i], iy[i]
-        if a ~= b then
-          return a < b
-        end
-      end
-      return true
+    -- flip the sign bits, so negatives order before positives
+    local xhigh, yhigh = ix[BINT_SIZE] ~ BINT_WORDMSB, iy[BINT_SIZE] ~ BINT_WORDMSB
+    if xhigh ~= yhigh then
+      return xhigh < yhigh
     end
-    return xneg and not yneg
+    for i=BINT_SIZE-1,1,-1 do
+      local a, b = ix[i], iy[i]
+      if a ~= b then
+        return a < b
+      end
+    end
+    return true
   end
   return bint_tocomparable(ix or x, y) <= bint_tocomparable(iy or y, x)
 end

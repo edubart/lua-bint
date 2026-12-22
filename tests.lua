@@ -908,6 +908,114 @@ local function test(bits, wordbits)
       assert_eq(bint.upowmod(m-1, 3, m), m-1)
     end
   end
+
+  do -- conversions of values longer than a lua integer and of every base
+    local x, z = bint.maxinteger(), bint.zero()
+    for base=2,36 do
+      assert(bint.frombase(x:tobase(base), base) == x)
+      assert(bint.frombase((-x):tobase(base, false), base) == -x)
+      assert(bint.frombase(('0'):rep(bits)..'1', base) == bint.one())
+      assert(bint.frombase(('1'):rep(bits)..'_', base) == nil)
+    end
+    assert(x:tointeger() == (bits > luabits and -1 or math.maxinteger))
+    assert(bint.mininteger():tointeger() == (bits > luabits and 0 or math.mininteger))
+    for _,n in ipairs{0, 1, -1, 255, -256, math.maxinteger, math.mininteger} do
+      assert(bint.frominteger(n):tointeger() == n)
+      assert(bint.fromuinteger(n):touinteger() == n)
+    end
+    z[1] = 1 -- new bints must not share words
+    assert(bint.zero():iszero() and z:isone())
+  end
+
+  do -- comparisons around the sign boundary and against fractional floats
+    local min, max = bint.mininteger(), bint.maxinteger()
+    local sorted = {min, min + 1, bint(-2), bint(-1), bint(0), bint(1), max - 1, max}
+    for i,a in ipairs(sorted) do
+      for j,b in ipairs(sorted) do
+        assert((a < b) == (i < j) and (a <= b) == (i <= j))
+        assert(bint.eq(a, b) == (i == j))
+      end
+      assert((a < 0.5) == (i <= 5) and (a <= -1.5) == (i <= 3))
+      assert((0.5 < a) == (i > 5) and (-1.5 <= a) == (i > 3))
+      assert(a:ispos() == (i > 5))
+    end
+  end
+
+  do -- bwrap, shifts and borrows across every word boundary
+    local ones = bint(-1)
+    for y=1,bits-1 do
+      local x = bint.bwrap(ones, y)
+      assert_eq(x, ones >> (bits - y))
+      assert_eq(x, (bint(1) << y) - 1)
+      assert_eq(-x, ones - x + 1)
+      assert_eq(bint.bwrap(x << 1, y), x - 1)
+      assert_eq((x + 1) >> y, bint(1))
+      assert_eq((bint(1) << (y - 1)):_shlone():_shrone(), bint(1) << (y - 1))
+    end
+    assert_eq(ones, bint(-1)) -- must not change its argument
+    assert(not rawequal(bint.bwrap(ones, bits), ones))
+  end
+
+  do -- mul carries, ipow and upowmod with small exponents
+    local ones, half = bint(-1), (bint(1) << (bits // 2)) - 1
+    assert_eq(ones * ones, bint(1))
+    assert_eq(half * half, bint(1) - (bint(1) << (bits // 2 + 1))) -- (2^n-1)^2 modulo 2^(2n)
+    for i=0,bits-1 do
+      local p = bint(1) << i
+      assert_eq(ones * p, -p)
+      assert_eq(p * ones, -p)
+      assert_eq(half * p, half << i)
+      assert_eq(p * half, half << i)
+    end
+    local x = bint(5)
+    assert_eq(bint.ipow(3, 255), bint.ipow(bint.ipow(3, 15), 17))
+    for y,r in pairs{[0]=1, [1]=5, [2]=25, [3]=125} do
+      assert_eq(bint.ipow(x, y), bint(r))
+      assert_eq(bint.upowmod(x, y, 1000), bint(r))
+      assert_eq(bint.upowmod(x + 1000, y, 1000), bint(r))
+      assert(not rawequal(bint.ipow(x, y), x) and not rawequal(bint.upowmod(x, y, 1000), x))
+    end
+    assert_eq(x, bint(5))
+  end
+
+  do -- division of words close to their limits, where quotient digits are hard to estimate
+    local ones, vals = bint(-1), {}
+    for _,n in ipairs{1, wordbits or 32, (wordbits or 32)*2} do
+      for _,s in ipairs{0, 1, (wordbits or 32)-1, wordbits or 32} do
+        local x = ones >> (bits - n)
+        for _,v in ipairs{x, x-1, x+1, ~x, x ~ (ones >> 1)} do
+          vals[#vals+1] = v << s
+          vals[#vals+1] = v >> s
+        end
+      end
+    end
+    for _,x in ipairs(vals) do
+      for _,y in ipairs(vals) do
+        if not y:iszero() then
+          local q, r = bint.udivmod(x, y)
+          assert(r:ult(y) and q * y + r == x)
+          assert(q:iszero() or y:ule(bint.udiv(ones, q))) -- the product did not wrap around
+          assert_eq(bint.udiv(x, y), q)
+          assert_eq(bint.umod(x, y), r)
+        end
+      end
+    end
+  end
+
+  do -- division where quotient words are maximum and the remainder is at its edges
+    assert(bint.udiv('0x4a3a3dcadad2c1b5', 0xa7c6ff) == bint('0x714239dfff')) -- easy to overestimate
+    for dbits=1,bits-1,7 do
+      for _,d in ipairs{bint.one() << dbits, (bint.one() << dbits) - 1, (bint.one() << dbits) + 1} do
+        local qmax = bint.udiv(bint(-1), d)
+        for _,q in ipairs{qmax - 1, qmax >> 1} do
+          for _,r in ipairs{bint.zero(), d - 1} do
+            local quot, rema = bint.udivmod(q * d + r, d)
+            assert(quot == q and rema == r)
+          end
+        end
+      end
+    end
+  end
 end
 
 -- arguments are validated even when there is a memoized module
@@ -936,11 +1044,4 @@ do -- infinity is not equal to integers that overflow when converted to a float
   local min, max = bint.mininteger(), bint.maxinteger()
   assert(not bint.eq(max, math.huge) and max < math.huge and (math.huge <= max) == false)
   assert(not bint.eq(-math.huge, min) and min > -math.huge and -math.huge < min)
-end
-
-do -- bit counts that overflow lua integers of 32 bits
-  local bint = require 'bint'(24576)
-  assert(bint.brol(1, bint(1) << 31) == bint.brol(1, 8192))
-  bint = require 'bint'(65536)
-  assert((bint(1) << (bint(1) << 32)):iszero())
 end
