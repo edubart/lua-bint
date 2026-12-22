@@ -24,6 +24,25 @@ local function test(bits, wordbits)
     assert(bint.abs(a - b) <= 1e-6, 'assertion failed')
   end
 
+  do -- conversion failures return exactly one value, a nil
+    local function assert_nil(...)
+      assert(select('#', ...) == 1 and (...) == nil)
+    end
+    for _,name in ipairs{'fromuinteger', 'frominteger', 'frombase', 'fromstring', 'tobint', 'parse',
+                         'touinteger', 'tointeger', 'tonumber', 'tobase', 'trunc'} do
+      assert_nil(bint[name]('invalid'))
+      assert_nil(bint[name]({}))
+    end
+    for _,name in ipairs{'fromuinteger', 'frominteger', 'tobint', 'touinteger', 'tointeger', 'tobase'} do
+      assert_nil(bint[name](1.5))
+    end
+    assert_nil(bint.frombase('invalid text that is not small', 10))
+    assert_nil(bint.frombase('99999999999999999999z', 10))
+    assert_nil(bint.frombase('1', 37))
+    assert_nil(bint.tobase(1, 37))
+    assert_nil(bint.trunc(2.0^64))
+  end
+
   do --utils
     assert(bint(-2):iszero() == false)
     assert(bint(-1):iszero() == false)

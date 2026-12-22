@@ -205,6 +205,7 @@ local function tointeger(x)
   if ty == 'integer' then
     return x
   end
+  return nil
 end
 
 --- Create a bint from an unsigned integer.
@@ -227,6 +228,7 @@ function bint.fromuinteger(x)
     end
     return n
   end
+  return nil
 end
 local bint_fromuinteger = bint.fromuinteger
 
@@ -257,6 +259,7 @@ function bint.frominteger(x)
     end
     return n
   end
+  return nil
 end
 local bint_frominteger = bint.frominteger
 
@@ -297,12 +300,12 @@ end
 -- @return A new bint or nil in case the conversion failed.
 function bint.frombase(s, base)
   if type(s) ~= 'string' then
-    return
+    return nil
   end
   base = tointeger(base or 10)
   if not (base and base >= 2 and base <= 36) then
     -- number base is too large
-    return
+    return nil
   end
   local step = getbasestep(base)
   if #s < step and not s:find('%s') then
@@ -312,7 +315,7 @@ function bint.frombase(s, base)
   local sign, int = s:match('^([+-]?)(%w+)$')
   if not (sign and int) then
     -- invalid integer string representation
-    return
+    return nil
   end
   local n = bint_zero()
   for i=1,#int,step do
@@ -320,7 +323,7 @@ function bint.frombase(s, base)
     local d = tonumber(part, base)
     if not d then
       -- invalid integer string representation
-      return
+      return nil
     end
     if i > 1 then
       n = n * ipow(1, base, #part)
@@ -343,7 +346,7 @@ local bint_frombase = bint.frombase
 -- @see bint.frombase
 function bint.fromstring(s)
   if type(s) ~= 'string' then
-    return
+    return nil
   end
   if s:find('^[+-]?[0-9]+$') then
     return bint_frombase(s, 10)
@@ -352,6 +355,7 @@ function bint.fromstring(s)
   elseif s:find('^[+-]?0[bB][01]+$') then
     return bint_frombase(s:gsub('0[bB]', '', 1), 2)
   end
+  return nil
 end
 local bint_fromstring = bint.fromstring
 
@@ -444,6 +448,7 @@ function bint.tobint(x, clone)
   elseif ty == 'string' then
     return bint_fromstring(x)
   end
+  return nil
 end
 local tobint = bint.tobint
 
@@ -568,12 +573,12 @@ function bint.tobase(x, base, unsigned)
   x = tobint(x)
   if not x then
     -- x is a fractional float or something else
-    return
+    return nil
   end
   base = tointeger(base or 10)
   if not (base and base >= 2 and base <= 36) then
     -- number base is too large
-    return
+    return nil
   end
   if unsigned == nil then
     unsigned = base ~= 10
@@ -1003,7 +1008,7 @@ function bint.trunc(x)
       end
       return bint_frominteger(x)
     end
-    return
+    return nil
   end
   return bint_new(x)
 end
