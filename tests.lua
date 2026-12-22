@@ -129,11 +129,9 @@ local function test(bits, wordbits)
     end
     assert(bint.frombase('ABCDEFABCDEFABCDEFABCDEF', 16) == bint.frombase('abcdefabcdefabcdefabcdef', 16))
     assert(bint.frombase('AAAAAAAAAAAAAAAAAAA_') == nil)
-
     assert(bint(9592924) .. '_MyString' == '9592924_MyString')
     assert('MyString_' .. bint(9592924) == 'MyString_9592924')
     assert('MyString_' .. bint(9592924) .. "_MyString" == 'MyString_9592924_MyString')
-    
     assert(bint.fromstring(1) == nil)
     assert(bint.eq(bint.fromstring('0xff'), 0xff))
     assert(bint.eq(bint.fromstring('+0xff'), 0xff))
@@ -688,13 +686,29 @@ local function test(bits, wordbits)
     assert_eq(bint(1) << bint(bits-1), bint.mininteger())
     assert_eq(bint(8) << bint(-3), bint(1))
 
-    do -- shift by words, up to all words
+    do -- shift by whole words
       local size = #bint(0)
-      assert_eq(bint.mininteger():_shrwords(size-1), bint.mininteger() >> (bits - bits//size))
-      assert_eq(bint(-1):_shrwords(size), bint(0))
-      assert_eq(bint(-1):_shrwords(size+1), bint(0))
-      assert_eq(bint(-1):_shlwords(size), bint(0))
-      assert_eq(#bint(-1):_shlwords(size+1), size) -- no words are added
+      local step = bits//size
+      assert_eq(bint.mininteger() >> (bits - step), bint(1) << (step - 1))
+      assert_eq(bint(1) << (bits - step) >> (bits - step), bint(1))
+      assert_eq(#(bint(-1) << step), size) -- no words are added
+      assert_eq(#(bint(-1) >> step), size)
+      assert_eq(#(bint(-1) << (bits + 1)), size)
+      assert_eq(bint(-1) << 0, bint(-1))
+      assert_eq(bint(-1) >> 0, bint(-1))
+      local x = bint(1)
+      assert(not rawequal(x << 0, x) and not rawequal(x >> 0, x)) -- always a new reference
+    end
+  end
+
+  do -- operands are never modified
+    for _,name in ipairs{'inc', 'dec', 'abs', 'floor', 'ceil', 'trunc', 'bwrap', 'brol', 'bror', 'max', 'min', 'tobase',
+                         'udivmod', 'tdivmod', 'idivmod', 'ipow', '__add', '__sub', '__mul', '__idiv', '__mod', '__unm',
+                         '__shl', '__shr', '__band', '__bor', '__bxor', '__bnot', '__lt', '__le', '__eq'} do
+      local x, y = bint(-255), bint(15)
+      bint[name](x, y)
+      assert_eq(x, bint(-255))
+      assert_eq(y, bint(15))
     end
   end
 
@@ -919,10 +933,26 @@ local function test(bits, wordbits)
     end
   end
 
+  do -- upowmod with large exponents
+    local x, m = bint(765432), bint(1000003)
+    local alldigits = bint.frombase(('fedcba9876543210'):rep(bits // 64), 16)
+    for _,y in ipairs{bint.maxinteger(), bint.mininteger(), bint(-1), alldigits, bint(1) << (bits // 2)} do
+      local z = bint(1)
+      for i=bits-1,0,-1 do -- one bit at a time
+        z = (z * z) % m
+        if ((y >> i) & 1):isone() then
+          z = (z * x) % m
+        end
+      end
+      assert_eq(bint.upowmod(x, y, m), z)
+    end
+  end
+
   do -- upowmod
     assert_eq(bint.upowmod(65, 17, 3233):tointeger(), 2790)
     assert_eq(bint.upowmod(2790, 413, 3233):tointeger(), 65)
     assert_eq(bint.upowmod(2790, 413, 1):tointeger(), 0)
+    assert_eq(bint.upowmod(2790, 0, 1):tointeger(), 0)
     assert_eq(bint.upowmod(2790, 0, 3233):tointeger(), 1)
 
     -- arguments are validated even when the result does not depend on them
@@ -979,6 +1009,7 @@ local function test(bits, wordbits)
       assert_eq(-x, ones - x + 1)
       assert_eq(bint.bwrap(x << 1, y), x - 1)
       assert_eq((x + 1) >> y, bint(1))
+      assert_eq((x + 1) >> 1, bint(1) << (y - 1))
       assert_eq((bint(1) << (y - 1)):_shlone():_shrone(), bint(1) << (y - 1))
     end
     assert_eq(ones, bint(-1)) -- must not change its argument
@@ -989,6 +1020,7 @@ local function test(bits, wordbits)
     local ones, half = bint(-1), (bint(1) << (bits // 2)) - 1
     assert_eq(ones * ones, bint(1))
     assert_eq(half * half, bint(1) - (bint(1) << (bits // 2 + 1))) -- (2^n-1)^2 modulo 2^(2n)
+    assert_eq(#(ones * 5), #ones) -- no words are added
     for i=0,bits-1 do
       local p = bint(1) << i
       assert_eq(ones * p, -p)
@@ -1063,6 +1095,7 @@ test(64, 16)
 test(64, 8)
 test(72, 8)
 test(72, 9)
+test(80, 10)
 test(96, 12)
 test(128)
 test(160)

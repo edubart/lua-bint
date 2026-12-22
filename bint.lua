@@ -758,34 +758,6 @@ function bint:_shrone()
   return self
 end
 
--- Bitwise left shift words of a bint (in-place). Used only internally.
-function bint:_shlwords(n)
-  for i=BINT_SIZE,n+1,-1 do
-    self[i] = self[i - n]
-  end
-  for i=1,math_min(n, BINT_SIZE) do
-    self[i] = 0
-  end
-  return self
-end
-
--- Bitwise right shift words of a bint (in-place). Used only internally.
-function bint:_shrwords(n)
-  if n < BINT_SIZE then
-    for i=1,BINT_SIZE-n do
-      self[i] = self[i + n]
-    end
-    for i=BINT_SIZE-n+1,BINT_SIZE do
-      self[i] = 0
-    end
-  else
-    for i=1,BINT_SIZE do
-      self[i] = 0
-    end
-  end
-  return self
-end
-
 --- Increment a bint by one (in-place).
 function bint:_inc()
   for i=1,BINT_SIZE do
@@ -1038,16 +1010,19 @@ function bint.__mul(x, y)
     while ystart < ysize and iy[ystart] == 0 do -- skip zeros in the low words
       ystart = ystart + 1
     end
-    local wordmax, nbits = BINT_WORDMAX, BINT_WORDBITS -- locals are faster than upvalues
+    local wordmax, nbits, size = BINT_WORDMAX, BINT_WORDBITS, BINT_SIZE -- locals are faster than upvalues
     for j=0,xsize-1 do
       local a = ix[j+1]
       if a ~= 0 then
         -- the sum fits in an unsigned lua integer, (2^n-1)^2 + 2*(2^n-1) = 2^(2n)-1 for n bit words
-        local carry = 0
-        for i=j+ystart,math_min(j+ysize+1, BINT_SIZE) do
+        local carry, last = 0, j + ysize
+        for i=j+ystart,last < size and last or size do
           carry = carry + a * iy[i-j] + z[i]
           z[i] = carry & wordmax
           carry = carry >> nbits
+        end
+        if last < size then -- the word after the row is still zero
+          z[last+1] = carry
         end
       end
     end
@@ -1113,12 +1088,6 @@ function bint.eq(x, y)
 end
 local bint_eq = bint.eq
 
--- Read the bits of a bint from bit s of word i onwards as a lua integer, they must fit in two words.
--- Note that s can be one more than the word bits, lua shifts by negative amounts to the other side.
-local function getbits(x, i, s)
-  return (x[i] or 0) >> s | (x[i+1] or 0) << (BINT_WORDBITS - s) | (x[i+2] or 0) << (2*BINT_WORDBITS - s)
-end
-
 --- Perform unsigned division and modulo operation between two integers considering bints.
 -- This is effectively the same of @{bint.udiv} and @{bint.umod}.
 -- @param x The numerator, must be a bint or a lua integer.
@@ -1149,17 +1118,21 @@ function bint.udivmod(x, y)
   while top < BINT_WORDMSB do
     top, shift = top << 1, shift - 1
   end
+  -- shift1 can be -1, lua shifts by negative amounts to the other side
+  local shift1, shift2 = BINT_WORDBITS - shift, 2*BINT_WORDBITS - shift
   -- round the leading bits up to a single word (high), and keep by how much they were increased (frac),
   -- in units of 1/2^wordbits and rounded down, this way quotients are never overestimated
-  local lead = getbits(deno, denosize - 2, shift)
+  local lead = (deno[denosize-2] or 0) >> shift | (deno[denosize-1] or 0) << shift1 | deno[denosize] << shift2
   local high, frac = (lead >> BINT_WORDBITS) + 1, BINT_WORDMAX - (lead & BINT_WORDMAX)
   local quot = bint_zero()
   local wordmax, nbits = BINT_WORDMAX, BINT_WORDBITS -- locals are faster than upvalues
   -- compute one word of the quotient at a time, from the left
   for j=numesize-denosize,0,-1 do
     local last = math_min(denosize + j + 1, numesize)
+    -- read the leading bits of the numerator at the same position
+    local k = denosize + j
+    local n = (nume[k-1] or 0) >> shift | nume[k] << shift1 | (nume[k+1] or 0) << shift2
     -- estimate the quotient word, then refine it with what was lost by the rounding
-    local n = getbits(nume, denosize + j - 1, shift)
     local q = n // high
     q = q + (n % high + ((q * frac) >> BINT_WORDBITS)) // high
     repeat
@@ -1389,12 +1362,24 @@ function bint.upowmod(x, y, m)
     return setmetatable(table_move(wide.upowmod(wx, wy, wm), 1, BINT_SIZE, 1, {}), bint)
   end
   x = bint_umod(x, m)
-  -- compute exponentiation by squaring, from the highest bit of the exponent
+  -- use 4 bits of large exponents at a time, because it needs fewer multiplications
+  local nbits = getsize(y) * BINT_WORDBITS > 64 and BINT_WORDBITS % 4 == 0 and 4 or 1
+  local mask = (1 << nbits) - 1
+  local pows = {x} -- small powers of x
+  for i=2,mask do
+    pows[i] = bint_umod(pows[i-1] * x, m)
+  end
+  -- compute exponentiation by squaring, from the highest digit of the exponent
   local z -- nil means one
-  for i=getsize(y)*BINT_WORDBITS-1,0,-1 do
-    z = z and bint_umod(z * z, m)
-    if (y[i // BINT_WORDBITS + 1] >> (i % BINT_WORDBITS)) & 1 == 1 then
-      z = z and bint_umod(z * x, m) or x
+  for i=getsize(y)*BINT_WORDBITS-nbits,0,-nbits do
+    if z then
+      for _=1,nbits do
+        z = bint_umod(z * z, m)
+      end
+    end
+    local digit = (y[i // BINT_WORDBITS + 1] >> (i % BINT_WORDBITS)) & mask
+    if digit ~= 0 then
+      z = z and bint_umod(z * pows[digit], m) or pows[digit]
     end
   end
   return z or bint_one()
@@ -1416,26 +1401,30 @@ end
 -- @return The result of shift operation, a bint.
 -- @raise Asserts in case inputs are not convertible to integers.
 function bint.__shl(x, y)
-  x, y = bint_new(x), bint_assert_tointeger(y)
-  if y <= -BINT_BITS or y >= BINT_BITS then
-    return bint_zero()
-  end
-  if y < 0 then
+  x, y = bint_assert_convert(x), bint_assert_tointeger(y)
+  if y < 0 and y > -BINT_BITS then
     return x >> -y
   end
-  local nvals = y // BINT_WORDBITS
-  if nvals ~= 0 then
-    x:_shlwords(nvals)
-    y = y - nvals * BINT_WORDBITS
-  end
-  if y ~= 0 then
-    local wordbitsmy = BINT_WORDBITS - y
-    for i=BINT_SIZE,2,-1 do
-      x[i] = ((x[i] << y) | (x[i-1] >> wordbitsmy)) & BINT_WORDMAX
+  local z = bint_zero()
+  if y >= 0 and y < BINT_BITS then
+    -- split into words and bits to shift
+    local n, wordmax = y // BINT_WORDBITS, BINT_WORDMAX
+    y = y % BINT_WORDBITS
+    if y == 0 then -- only whole words
+      for i=n+1,BINT_SIZE do -- table.move is slower, because it may compare x with z when moving up
+        z[i] = x[i-n]
+      end
+      return z
     end
-    x[1] = (x[1] << y) & BINT_WORDMAX
+    local wordbitsmy = BINT_WORDBITS - y
+    local low = 0 -- bits coming from the previous word
+    for i=n+1,BINT_SIZE do
+      local a = x[i-n]
+      z[i] = (a << y | low) & wordmax
+      low = a >> wordbitsmy
+    end
   end
-  return x
+  return z
 end
 
 --- Bitwise right shift integers considering bints.
@@ -1444,26 +1433,27 @@ end
 -- @return The result of shift operation, a bint.
 -- @raise Asserts in case inputs are not convertible to integers.
 function bint.__shr(x, y)
-  x, y = bint_new(x), bint_assert_tointeger(y)
-  if y <= -BINT_BITS or y >= BINT_BITS then
-    return bint_zero()
-  end
-  if y < 0 then
+  x, y = bint_assert_convert(x), bint_assert_tointeger(y)
+  if y < 0 and y > -BINT_BITS then
     return x << -y
   end
-  local nvals = y // BINT_WORDBITS
-  if nvals ~= 0 then
-    x:_shrwords(nvals)
-    y = y - nvals * BINT_WORDBITS
-  end
-  if y ~= 0 then
-    local wordbitsmy = BINT_WORDBITS - y
-    for i=1,BINT_SIZE-1 do
-      x[i] = ((x[i] >> y) | (x[i+1] << wordbitsmy)) & BINT_WORDMAX
+  local z = bint_zero()
+  if y >= 0 and y < BINT_BITS then
+    -- split into words and bits to shift
+    local n, wordmax = y // BINT_WORDBITS, BINT_WORDMAX
+    y = y % BINT_WORDBITS
+    if y == 0 then -- only whole words
+      return table_move(x, n + 1, BINT_SIZE, 1, z)
     end
-    x[BINT_SIZE] = x[BINT_SIZE] >> y
+    local wordbitsmy = BINT_WORDBITS - y
+    local high = 0 -- bits coming from the next word
+    for i=BINT_SIZE,n+1,-1 do
+      local a = x[i]
+      z[i-n] = (a >> y | high) & wordmax
+      high = a << wordbitsmy
+    end
   end
-  return x
+  return z
 end
 
 --- Bitwise AND bints (in-place).
