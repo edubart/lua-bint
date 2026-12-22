@@ -1,4 +1,4 @@
--- Compute the first 100 digits on pi using the Machin-like formula
+-- Compute the first 100 digits of pi using the Machin-like formula
 -- See https://en.wikipedia.org/wiki/Machin-like_formula
 
 local bint = require 'bint'(512)

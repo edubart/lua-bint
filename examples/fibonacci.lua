@@ -1,4 +1,4 @@
--- Compute the 1000th Fibonacci number
+-- Compute the 1001st Fibonacci number
 -- See https://en.wikipedia.org/wiki/Fibonacci_number
 
 local bint = require 'bint'(768)
@@ -13,7 +13,7 @@ local function fibonacci(n)
 end
 
 local x = fibonacci(1001)
-print('The 1000th fibonnaci number is:')
+print('The 1001st Fibonacci number is:')
 print(x)
 
 assert(tostring(x) == '\z

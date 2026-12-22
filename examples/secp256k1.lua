@@ -3,7 +3,7 @@
 
 local bint = require 'bint'(768)
 
--- Returns modular multiplicative inverse m s.t. (a * m) % m == 1
+-- Returns modular multiplicative inverse x of a s.t. (a * x) % m == 1
 local function modinv(a, m)
     local r, inv, s = bint(m), bint.one(), bint.zero()
     while not r:iszero() do
@@ -50,7 +50,7 @@ end
 -- Add two points in the curve
 function CurvePoint.__add(a, b)
     assert(a._secp256k1 and b._secp256k1, 'invalid params')
-    -- handle special case of P + O = O + P = O
+    -- handle special case of P + O = O + P = P
     if a == O then return b end
     if b == O then return a end
     -- handle special case of P + (-P) = O
@@ -68,20 +68,61 @@ function CurvePoint.__add(a, b)
     return CurvePoint{x=x, y=y}
 end
 
+-- The functions below use Jacobian coordinates, where (x, y, z) represents the point (x/z^2, y/z^3),
+-- and z is zero for the point at infinity. This way points can be added without computing a modular
+-- inverse every time, which is by far the slowest operation.
+
+-- Double a point in Jacobian coordinates.
+local function jacobian_double(x, y, z)
+    local yy = (y * y) % P
+    local s = (4 * x * yy) % P
+    local m = (3 * x * x) % P -- there is no A term, because it is zero for this curve
+    local rx = (m*m - 2*s) % P
+    local ry = (m*(s - rx) - 8*yy*yy) % P
+    local rz = (2 * y * z) % P
+    return rx, ry, rz
+end
+
+-- Add a point in Jacobian coordinates with the curve point p.
+local function jacobian_add(x, y, z, p)
+    -- handle special case of O + P = P
+    if z:iszero() then return p.x, p.y, bint.one() end
+    local zz = (z * z) % P
+    local h = (p.x * zz - x) % P
+    local r = (p.y * (zz * z % P) - y) % P
+    if h:iszero() then -- both points have the same x
+        -- handle special case of P + P
+        if r:iszero() then return jacobian_double(x, y, z) end
+        -- handle special case of P + (-P) = O
+        return bint.one(), bint.one(), bint.zero()
+    end
+    local hh = (h * h) % P
+    local hhh = (h * hh) % P
+    local v = (x * hh) % P
+    local rx = (r*r - hhh - 2*v) % P
+    local ry = (r*(v - rx) - y*hhh) % P
+    local rz = (z * h) % P
+    return rx, ry, rz
+end
+
 -- Multiply point p by scalar n.
 function CurvePoint.__mul(p, n)
     n = bint(n)
-    assert(n:ispos() and p._secp256k1, 'invalid params')
-    local res = O
-    local acc = p
-    while n:ispos() do
-        if n:isodd() then
-            res = res + acc
+    assert(not n:isneg() and p._secp256k1, 'invalid params')
+    if p == O then return O end
+    -- double and add, from the highest to the lowest bit
+    local x, y, z = bint.one(), bint.one(), bint.zero()
+    for bit in n:tobase(2):gmatch('.') do
+        x, y, z = jacobian_double(x, y, z)
+        if bit == '1' then
+            x, y, z = jacobian_add(x, y, z, p)
         end
-        n:_shrone()
-        acc = acc + acc
     end
-    return res
+    if z:iszero() then return O end
+    -- convert back to a curve point, this is the only modular inverse needed
+    local zinv = modinv(z, P)
+    local zzinv = (zinv * zinv) % P
+    return CurvePoint{x=(x * zzinv) % P, y=(y * (zzinv * zinv % P)) % P}
 end
 
 -- Checks if a point is on the curve, meaning if y^2 = x^3 + 7 holds true.
@@ -112,19 +153,21 @@ end
 
 do -- Test encrypt and decrypt
     -- Very simple XOR crypt (very insecure, but works for demo purposes, use a better cipher like AES!)
-    local function xorcrypt(msg, symmetric_private_key)
-        local xor_key = symmetric_private_key.x ~ symmetric_private_key.y
+    local function xorcrypt(msg, shared_key)
+        local xor_key = shared_key.x ~ shared_key.y
         return msg ~ xor_key
     end
 
-    -- Encrypt message using a private symmetric key and the curve public key.
-    local function encrypt(msg, symmetric_private_key, public_key)
-        return xorcrypt(msg, public_key * symmetric_private_key)
+    -- Encrypt message using the ephemeral private key and the receiver public key.
+    local function encrypt(msg, ephemeral_private_key, public_key)
+        return xorcrypt(msg, public_key * ephemeral_private_key)
     end
 
-    -- Decrypt message using a public symmetric key and the curve private key.
-    local function decrypt(msg, symmetric_public_key, private_key)
-        return xorcrypt(msg, symmetric_public_key * private_key)
+    -- Decrypt message using the ephemeral public key and the receiver private key.
+    local function decrypt(msg, ephemeral_public_key, private_key)
+        -- an invalid point could leak information about the private key
+        assert(ephemeral_public_key ~= O and ephemeral_public_key:valid(), 'invalid ephemeral public key')
+        return xorcrypt(msg, ephemeral_public_key * private_key)
     end
 
     print 'Message encryption test:'
@@ -138,50 +181,61 @@ do -- Test encrypt and decrypt
     print('public_key = ' .. tostring(public_key))
     assert(public_key:valid())
 
-    -- Generate a random scalar (ideally should be a random number)
-    local symmetric_private_key = bint.frombe('Symmetric key random, hide it!')
-    local symmetric_public_key = G * symmetric_private_key
-    assert(symmetric_public_key:valid())
+    -- Choose an ephemeral private key (must be a secret random number, never reused for another message!)
+    local ephemeral_private_key = bint.frombe('Ephemeral key random, hide it!')
+    local ephemeral_public_key = G * ephemeral_private_key
 
-    local message = bint.frombe('Hello world!')
-    local encrypted_message = encrypt(message, symmetric_private_key, public_key)
-    print('Message: ' .. message:tobe(true))
+    local message = 'Hello world!'
+    local encrypted_message = encrypt(bint.frombe(message), ephemeral_private_key, public_key)
+    print('Message: ' .. message)
     print('encrypted_message = 0x' .. encrypted_message:tobase(16))
 
-    local decrypted_message = decrypt(encrypted_message, symmetric_public_key, private_key)
-    print('Decoded: ' .. decrypted_message:tobe(true))
-    assert(message == decrypted_message)
+    local decrypted_message = decrypt(encrypted_message, ephemeral_public_key, private_key)
+    local decoded = decrypted_message:tobe(true)
+    print('Decoded: ' .. decoded)
+    assert(decoded == message)
 end
 
-do -- Test message signature using EdDSA (see https://en.wikipedia.org/wiki/EdDSA)
+do -- Test message signature using ECDSA (see https://en.wikipedia.org/wiki/Elliptic_Curve_Digital_Signature_Algorithm)
     print('Message signature test:')
 
     -- Simple hash for demo purposes (not very secure, use a better hash like SHA-256!)
-    local function hash(msg, sign_public_key, public_key)
-        local function h(v) return (v << 13) ~ (v >> 17) ~ (v << 5) end
-        local s = bint.zero()
+    local function hash(msg)
         local k = bint('0x9ddfea08eb382d69')
-        s = (h(msg) ~ s) * k; s = s ~ (s >> 47)
-        s = (h(sign_public_key.x) ~ s) * k; s = s ~ (s >> 47)
-        s = (h(sign_public_key.y) ~ s) * k; s = s ~ (s >> 47)
-        s = (h(public_key.x) ~ s) * k; s = s ~ (s >> 47)
-        s = (h(public_key.y) ~ s) * k; s = s ~ (s >> 47)
-        return s % bint.ipow(2, 256)
+        local mask = (bint.one() << 256) - 1
+        local function mix(s, v)
+            s = s ~ v
+            for _=1,8 do
+                s = (s * k) & mask; s = s ~ (s >> 47)
+            end
+            return s
+        end
+        local s = k
+        for i=1,#msg,32 do -- mix chunks of 256 bits
+            s = mix(s, bint.frombe(msg:sub(i, i+31)))
+        end
+        return mix(s, #msg)
     end
 
-    -- Signs a message using private keys
-    local function sign(message, sign_private_key, private_key)
-        local sign_public_key = G * sign_private_key
-        local public_key = G * private_key
-        local message_hash = hash(message, sign_public_key, public_key)
-        local sign_binding_factor = (sign_private_key + private_key * message_hash) % N
-        return sign_public_key, sign_binding_factor
+    -- Signs a message using the private key and a nonce.
+    local function sign(message, nonce, private_key)
+        local r = (G * nonce).x % N
+        local s = (modinv(nonce, N) * ((hash(message) + r * private_key) % N)) % N
+        assert(not r:iszero() and not s:iszero(), 'invalid nonce, choose another')
+        return r, s
     end
 
-    -- Verifies a message using public signature and public keys.
-    local function verify(message, sign_binding_factor, sign_public_key, public_key)
-        local message_hash = hash(message, sign_public_key, public_key)
-        return sign_public_key + public_key * message_hash == G * sign_binding_factor
+    -- Verifies a message signature using the public key.
+    local function verify(message, r, s, public_key)
+        -- the public key must be a point on the curve other than infinity, otherwise signatures could be forged
+        if public_key == O or not public_key:valid() then return false end
+        -- signature values must be in the range [1, N-1], for the same reason
+        if not (r:ispos() and r < N and s:ispos() and s < N) then return false end
+        local s_inv = modinv(s, N)
+        local u1 = (hash(message) * s_inv) % N
+        local u2 = (r * s_inv) % N
+        local point = G * u1 + public_key * u2
+        return point ~= O and point.x % N == r
     end
 
     -- Choose a private key
@@ -193,21 +247,26 @@ do -- Test message signature using EdDSA (see https://en.wikipedia.org/wiki/EdDS
     print('public_key = ' .. tostring(public_key))
     assert(public_key:valid())
 
-    -- Generate a random scalar (ideally should be a random number)
-    local sign_private_key = bint.frombe('Signature random, hide it!')
+    -- Choose a nonce (must be a secret random number, reusing it for another message reveals the private key!)
+    local nonce = bint.frombe('Signature random, hide it!')
 
-    local message = bint.frombe("Hello world!")
-    print('Message: '.. message:tobe(true))
+    local message = 'Hello world!'
+    print('Message: ' .. message)
 
     -- Sign message
-    local sign_public_key, sign_binding_factor = sign(message, sign_private_key, private_key)
-    print(string.format('signature = (%s, %s)', sign_public_key, sign_binding_factor))
-    assert(sign_public_key:valid())
+    local r, s = sign(message, nonce, private_key)
+    print(string.format('signature = (%s, %s)', r, s))
 
     -- Verify message
-    local ok = verify(message, sign_binding_factor, sign_public_key, public_key)
+    local ok = verify(message, r, s, public_key)
     print('Verification: ' .. tostring(ok))
     assert(ok == true)
+
+    -- Verification must fail for any other message
+    assert(verify('Hello w0rld!', r, s, public_key) == false)
+
+    -- Verification must fail for an invalid public key
+    assert(verify(message, (G * hash(message)).x % N, bint.one(), O) == false)
 end
 
 print('success!')

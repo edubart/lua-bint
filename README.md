@@ -85,11 +85,12 @@ For more usage examples check the
 Some interesting examples there:
 
 * [factorial.lua](https://github.com/edubart/lua-bint/blob/master/examples/factorial.lua) - calculate factorial of 100
-* [fibonacci.lua](https://github.com/edubart/lua-bint/blob/master/examples/fibonacci.lua) - calculate the 1001th number of the Fibonacci sequence
+* [fibonacci.lua](https://github.com/edubart/lua-bint/blob/master/examples/fibonacci.lua) - calculate the 1001st number of the Fibonacci sequence
 * [pi.lua](https://github.com/edubart/lua-bint/blob/master/examples/pi.lua) - calculate the first 100 digits of Pi
 * [e.lua](https://github.com/edubart/lua-bint/blob/master/examples/e.lua) - calculate the first 100 digits of Euler's number
-* [rsa.lua](https://github.com/edubart/lua-bint/blob/master/examples/rsa.lua) - simple RSA example for encrypting/decrypting messages
-* [secp256k1.lua](https://github.com/edubart/lua-bint/blob/master/examples/secp256k1.lua) - simple Secp256k1 elliptic curve example for encrypting/decrypting/signing messages
+* [rsa2048.lua](https://github.com/edubart/lua-bint/blob/master/examples/rsa2048.lua) - simple RSA-2048 example for encrypting/decrypting messages, with fast decryption using the Chinese Remainder Theorem
+* [secp256k1.lua](https://github.com/edubart/lua-bint/blob/master/examples/secp256k1.lua) - simple Secp256k1 elliptic curve example for encrypting/decrypting messages and signing them with ECDSA
+* [secp521r1.lua](https://github.com/edubart/lua-bint/blob/master/examples/secp521r1.lua) - simple Secp521r1 (NIST P-521) elliptic curve example for encrypting/decrypting messages and signing them with ECDSA
 
 ## Tests
 
