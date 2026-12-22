@@ -71,6 +71,7 @@ get the output from one of the following functions:
 * @{bint.tonumber} (convert to lua float, losing precision)
 * @{bint.tobase} (convert to a string in any base)
 * @{bint.__tostring} (convert to a string in base 10)
+* @{bint.__concat} (concatenate as a string in base 10)
 
 To output a very large integer with no loss you probably want to use @{bint.tobase}
 or call `tostring` to get a string representation.
@@ -1626,10 +1627,20 @@ function bint:__tostring()
   return self:tobase(10)
 end
 
---- Convert a bint to a string when concatenating it to an other string.
--- @see bint.tostring
-function bint.__concat(a, b)
-  return tostring(a) .. tostring(b)
+--- Concatenate a bint with a string, a number or another bint, bints are converted to base 10.
+-- @param x Left value to concatenate.
+-- @param y Right value to concatenate.
+-- @raise An error is thrown in case the other value cannot be concatenated.
+-- @see bint.__tostring
+function bint.__concat(x, y)
+  -- convert only bints, so lua still raises errors for invalid values such as nil
+  if getmetatable(x) == bint then
+    x = tostring(x)
+  end
+  if getmetatable(y) == bint then
+    y = tostring(y)
+  end
+  return x .. y
 end
 
 -- Allow creating bints by calling bint itself
