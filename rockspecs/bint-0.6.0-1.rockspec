@@ -1,8 +1,8 @@
 package = "bint"
-version = "0.5.2-1"
+version = "0.6.0-1"
 source = {
   url = "git://github.com/edubart/lua-bint.git",
-  tag = "v0.5.2"
+  tag = "v0.6.0"
 }
 description = {
   summary = "Arbitrary precision integer arithmetic library in pure Lua",

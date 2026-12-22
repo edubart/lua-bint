@@ -1,5 +1,5 @@
 --[[--
-lua-bint - v0.5.2 - 30/Oct/2024
+lua-bint - v0.6.0 - 21/Dec/2026
 Eduardo Bart - edub4rt@gmail.com
 https://github.com/edubart/lua-bint
 
