@@ -17,7 +17,7 @@ The main design goal of this library is to be small, correct, self contained and
 resources while retaining acceptable performance and feature completeness.
 
 The library is designed to follow recent Lua integer semantics, this means that
-integer overflow warps around,
+integer overflow wraps around,
 signed integers are implemented using two-complement arithmetic rules,
 integer division operations rounds towards minus infinity,
 any mixed operations with float numbers promotes the value to a float,
@@ -81,13 +81,14 @@ All library functions can be mixed with lua numbers,
 this makes easy to mix operations between bints and lua numbers,
 however the user should take care in some situations:
 
-* Don't mix integers and float operations if you want to work with integers only.
+* Don't mix integers and float operations if you want to work with integers only,
+floats that can be represented by a lua integer are treated as integers.
 * Don't use the regular equal operator ('==') to compare values from this library,
 unless you know in advance that both values are of the same primitive type,
 otherwise it will always return false, use @{bint.eq} to be safe.
 * Don't pass fractional numbers to functions that an integer is expected
-* Don't mix operations between bint classes with different sizes as this is not supported, this
-will throw assertions.
+* Don't mix operations between bint classes with different sizes as this is not supported, most
+operations will throw errors and the equal operator ('==') will always return false.
 * Remember that casting back to lua integers or numbers precision can be lost.
 * For dividing while preserving integers use the @{bint.__idiv} (the '//' operator).
 * For doing power operation preserving integers use the @{bint.ipow} function.
@@ -136,18 +137,19 @@ local function newmodule(bits, wordbits)
 local intbits = luainteger_bitsize()
 bits = bits or 256
 wordbits = wordbits or (intbits // 2)
+bits, wordbits = bits | 0, wordbits | 0 -- integral floats must be converted to integers
 
 -- Memoize bint modules
 local memoindex = bits * 64 + wordbits
-if memo[memoindex] then
+if memo[memoindex] and memo[memoindex].bits == bits then
   return memo[memoindex]
 end
 
 -- Validate
-assert(bits % wordbits == 0, 'bitsize is not multiple of word bitsize')
-assert(2*wordbits <= intbits, 'word bitsize must be half of the lua integer bitsize')
-assert(bits >= 64, 'bitsize must be >= 64')
 assert(wordbits >= 8, 'wordbits must be at least 8')
+assert(bits % wordbits == 0, 'bitsize is not multiple of word bitsize')
+assert(wordbits <= intbits // 2, 'word bitsize must be half of the lua integer bitsize')
+assert(bits >= 64, 'bitsize must be >= 64')
 assert(bits % 8 == 0, 'bitsize must be multiple of 8')
 
 -- Create bint module
@@ -297,17 +299,17 @@ function bint.frombase(s, base)
   if type(s) ~= 'string' then
     return
   end
-  base = base or 10
-  if not (base >= 2 and base <= 36) then
+  base = tointeger(base or 10)
+  if not (base and base >= 2 and base <= 36) then
     -- number base is too large
     return
   end
   local step = getbasestep(base)
-  if #s < step then
+  if #s < step and not s:find('%s') then
     -- string is small, use tonumber (faster)
     return bint_frominteger(tonumber(s, base))
   end
-  local sign, int = s:lower():match('^([+-]?)(%w+)$')
+  local sign, int = s:match('^([+-]?)(%w+)$')
   if not (sign and int) then
     -- invalid integer string representation
     return
@@ -359,12 +361,17 @@ local bint_fromstring = bint.fromstring
 -- @return A bint.
 function bint.fromle(buffer)
   assert(type(buffer) == 'string', 'buffer is not a string')
+  if BINT_WORDBITS % 8 ~= 0 then -- words are not made of whole bytes, convert using 8 bit words
+    return bint_frombase(newmodule(BINT_BITS, 8).fromle(buffer):tobase(16), 16)
+  end
   if #buffer > BINT_BYTES then -- trim extra bytes from the right
     buffer = buffer:sub(1, BINT_BYTES)
   elseif #buffer < BINT_BYTES then -- add missing bytes to the right
     buffer = buffer..('\x00'):rep(BINT_BYTES - #buffer)
   end
-  return setmetatable({BINT_LEPACKFMT:unpack(buffer)}, bint)
+  local x = setmetatable({BINT_LEPACKFMT:unpack(buffer)}, bint)
+  x[BINT_SIZE+1] = nil -- discard the position returned by unpack
+  return x
 end
 
 --- Create a new bint from a buffer of big-endian bytes.
@@ -373,12 +380,17 @@ end
 -- @return A bint.
 function bint.frombe(buffer)
   assert(type(buffer) == 'string', 'buffer is not a string')
+  if BINT_WORDBITS % 8 ~= 0 then -- words are not made of whole bytes, convert using 8 bit words
+    return bint_frombase(newmodule(BINT_BITS, 8).frombe(buffer):tobase(16), 16)
+  end
   if #buffer > BINT_BYTES then -- trim extra bytes from the left
     buffer = buffer:sub(-BINT_BYTES, #buffer)
   elseif #buffer < BINT_BYTES then -- add missing bytes to the left
     buffer = ('\x00'):rep(BINT_BYTES - #buffer)..buffer
   end
-  return setmetatable({BINT_LEPACKFMT:unpack(buffer:reverse())}, bint)
+  local x = setmetatable({BINT_LEPACKFMT:unpack(buffer:reverse())}, bint)
+  x[BINT_SIZE+1] = nil -- discard the position returned by unpack
+  return x
 end
 
 --- Create a new bint from a value.
@@ -392,7 +404,7 @@ function bint.new(x)
     local ty = type(x)
     if ty == 'number' then
       x = bint_frominteger(x)
-    elseif ty == 'string' then
+    else -- gives nil when x is not a string
       x = bint_fromstring(x)
     end
     assert(x, 'value cannot be represented by a bint')
@@ -474,7 +486,7 @@ end
 -- It works by taking absolute values then applying the sign bit in case needed.
 -- Note that lua cannot represent values larger than 64 bits,
 -- in that case integer values wrap around.
--- @param x A bint or value to be converted into an unsigned integer.
+-- @param x A bint or value to be converted into a signed integer.
 -- @return An integer or nil in case the input cannot be represented by an integer.
 -- @see bint.touinteger
 function bint.tointeger(x)
@@ -496,7 +508,21 @@ function bint.tointeger(x)
 end
 local bint_tointeger = bint.tointeger
 
-local function bint_assert_tointeger(x)
+-- Convert a bit count to a lua integer, a bint that does not fit is replaced by the largest count,
+-- or when wrap is true, by a count that is congruent to it modulo the bit size.
+local function bint_assert_tointeger(x, wrap)
+  if getmetatable(x) == bint then
+    local n, neg = 0, x:isneg()
+    x = neg and -x or x
+    for i=BINT_SIZE,1,-1 do
+      if n > (math_maxinteger >> BINT_WORDBITS) then
+        n = wrap and bint.umod(x, BINT_BITS):tointeger() or math_maxinteger
+        break
+      end
+      n = (n << BINT_WORDBITS) | x[i]
+    end
+    return neg and -n or n
+  end
   x = bint_tointeger(x)
   if not x then
     error('value has no integer representation')
@@ -536,16 +562,16 @@ end
 -- @param[opt] unsigned Whether to output as an unsigned integer.
 -- Defaults to false for base 10 and true for others.
 -- When unsigned is false the symbol '-' is prepended in negative values.
--- @return A string representing the input.
--- @raise An assert is thrown in case the base is invalid.
+-- @return A string representing the input, or nil in case the base is invalid or
+-- the input is not convertible to an integer.
 function bint.tobase(x, base, unsigned)
   x = tobint(x)
   if not x then
     -- x is a fractional float or something else
     return
   end
-  base = base or 10
-  if not (base >= 2 and base <= 36) then
+  base = tointeger(base or 10)
+  if not (base and base >= 2 and base <= 36) then
     -- number base is too large
     return
   end
@@ -603,17 +629,17 @@ function bint.tobase(x, base, unsigned)
         -- stop on leading zeros
         break
       end
-      table_insert(ss, 1, BASE_LETTERS[d])
+      table_insert(ss, BASE_LETTERS[d])
     end
   until xiszero
   if neg then
-    table_insert(ss, 1, '-')
+    table_insert(ss, '-')
   end
-  return table_concat(ss)
+  return table_concat(ss):reverse() -- digits were serialized from right to left
 end
 
 local function bint_assert_convert(x)
-  return assert(tobint(x), 'value has not integer representation')
+  return assert(tobint(x), 'value has no integer representation')
 end
 
 --- Convert a bint to a buffer of little-endian bytes.
@@ -623,6 +649,9 @@ end
 -- @raise Asserts in case input is not convertible to an integer.
 function bint.tole(x, trim)
   x = bint_assert_convert(x)
+  if BINT_WORDBITS % 8 ~= 0 then -- words are not made of whole bytes, convert using 8 bit words
+    return newmodule(BINT_BITS, 8).frombase(x:tobase(16), 16):tole(trim)
+  end
   local s = BINT_LEPACKFMT:pack(table_unpack(x))
   if trim then
     s = s:gsub('\x00+$', '')
@@ -640,6 +669,9 @@ end
 -- @raise Asserts in case input is not convertible to an integer.
 function bint.tobe(x, trim)
   x = bint_assert_convert(x)
+  if BINT_WORDBITS % 8 ~= 0 then -- words are not made of whole bytes, convert using 8 bit words
+    return newmodule(BINT_BITS, 8).frombase(x:tobase(16), 16):tobe(trim)
+  end
   local s = BINT_LEPACKFMT:pack(table_unpack(x)):reverse()
   if trim then
     s = s:gsub('^\x00+', '')
@@ -909,6 +941,7 @@ local bint_abs = bint.abs
 
 --- Take the floor of a number considering bints.
 -- @param x A bint or a lua number to perform the floor operation.
+-- @raise Asserts in case the result does not fit in a lua integer, unless x is a bint.
 function bint.floor(x)
   if getmetatable(x) == bint then
     return bint_new(x)
@@ -918,6 +951,7 @@ end
 
 --- Take ceil of a number considering bints.
 -- @param x A bint or a lua number to perform the ceil operation.
+-- @raise Asserts in case the result does not fit in a lua integer, unless x is a bint.
 function bint.ceil(x)
   if getmetatable(x) == bint then
     return bint_new(x)
@@ -929,7 +963,7 @@ end
 -- @param x A bint or a lua integer.
 -- @param y Number of right bits to preserve.
 function bint.bwrap(x, y)
-  x = bint_assert_convert(x)
+  x, y = bint_assert_convert(x), bint_assert_tointeger(y)
   if y <= 0 then
     return bint_zero()
   elseif y < BINT_BITS then
@@ -942,42 +976,22 @@ end
 -- @param x A bint or a lua integer.
 -- @param y Number of bits to rotate.
 function bint.brol(x, y)
-  x, y = bint_assert_convert(x), bint_assert_tointeger(y)
-  if y > 0 then
-    return (x << y) | (x >> (BINT_BITS - y))
-  elseif y < 0 then
-    if y ~= math_mininteger then
-      return x:bror(-y)
-    else
-      x:bror(-(y+1))
-      x:bror(1)
-    end
-  end
-  return x
+  x, y = bint_assert_convert(x), bint_assert_tointeger(y, true) % BINT_BITS
+  return (x << y) | (x >> (BINT_BITS - y))
 end
 
 --- Rotate right integer x by y bits considering bints.
 -- @param x A bint or a lua integer.
 -- @param y Number of bits to rotate.
 function bint.bror(x, y)
-  x, y = bint_assert_convert(x), bint_assert_tointeger(y)
-  if y > 0 then
-    return (x >> y) | (x << (BINT_BITS - y))
-  elseif y < 0 then
-    if y ~= math_mininteger then
-      return x:brol(-y)
-    else
-      x:brol(-(y+1))
-      x:brol(1)
-    end
-  end
-  return x
+  x, y = bint_assert_convert(x), bint_assert_tointeger(y, true) % BINT_BITS
+  return (x >> y) | (x << (BINT_BITS - y))
 end
 
 --- Truncate a number to a bint.
--- Floats numbers are truncated, that is, the fractional port is discarded.
+-- Float numbers are truncated, that is, the fractional part is discarded.
 -- @param x A number to truncate.
--- @return A new bint or nil in case the input does not fit in a bint or is not a number.
+-- @return A new bint or nil in case the input does not fit in a lua integer or is not a number.
 function bint.trunc(x)
   if getmetatable(x) ~= bint then
     x = tonumber(x)
@@ -1003,7 +1017,7 @@ function bint.max(x, y)
   if ix and iy then
     return bint_new(ix > iy and ix or iy)
   end
-  return bint_parse(math_max(x, y))
+  return bint_parse(math_max(x, y), true)
 end
 
 --- Take minimum between two numbers considering bints.
@@ -1015,7 +1029,7 @@ function bint.min(x, y)
   if ix and iy then
     return bint_new(ix < iy and ix or iy)
   end
-  return bint_parse(math_min(x, y))
+  return bint_parse(math_min(x, y), true)
 end
 
 --- Add an integer to a bint (in-place).
@@ -1123,6 +1137,9 @@ end
 -- @param x A bint to compare.
 -- @param y A bint to compare.
 function bint.__eq(x, y)
+  if getmetatable(x) ~= getmetatable(y) then -- not bints of the same size
+    return false
+  end
   for i=1,BINT_SIZE do
     if x[i] ~= y[i] then
       return false
@@ -1131,11 +1148,41 @@ function bint.__eq(x, y)
   return true
 end
 
+-- Convert a float to a bint when it can represent the exact same value.
+local function bint_fromfloat(x)
+  if math_type(x) == 'float' and x % 1 == 0 and x >= -2.0^(BINT_BITS-1) and x < 2.0^(BINT_BITS-1) then
+    local n, ax = setmetatable({}, bint), math_abs(x)
+    for i=1,BINT_SIZE do
+      n[i] = ax % (BINT_WORDMAX + 1) | 0
+      ax = ax // (BINT_WORDMAX + 1)
+    end
+    return x < 0 and n:_unm() or n
+  end
+end
+
+-- Convert x to a lua number to compare with y, a float that no bint can represent.
+-- When y is out of the bint range, any bint compares to it like zero does.
+-- Otherwise y is fractional, and rounding only happens to bints larger than any fractional float.
+-- This is not true for strings, their values may be rounded when converted to a float.
+local function bint_tocomparable(x, y)
+  if getmetatable(x) == bint and type(y) ~= 'string' then
+    local n = 0.0
+    if y > -2.0^(BINT_BITS-1) and y < 2.0^(BINT_BITS-1) then
+      local ax = x:abs()
+      for i=BINT_SIZE,1,-1 do
+        n = n * (BINT_WORDMAX + 1) + ax[i]
+      end
+    end
+    return x:isneg() and -n or n
+  end
+  return bint_tonumber(x)
+end
+
 --- Check if numbers are equal considering bints.
 -- @param x A bint or lua number to compare.
 -- @param y A bint or lua number to compare.
 function bint.eq(x, y)
-  local ix, iy = tobint(x), tobint(y)
+  local ix, iy = tobint(x) or bint_fromfloat(x), tobint(y) or bint_fromfloat(y)
   if ix and iy then
     return ix == iy
   end
@@ -1290,10 +1337,11 @@ local bint_umod = bint.umod
 -- @param x The numerator, a bint or lua number.
 -- @param y The denominator, a bint or lua number.
 -- @return The quotient following the remainder, both bint or lua number.
--- @raise Asserts on attempt to divide by zero or on division overflow.
+-- @raise Asserts on attempt to divide an integer by zero or on division overflow.
 -- @see bint.tdiv
 -- @see bint.tmod
 function bint.tdivmod(x, y)
+  x, y = bint_parse(x), bint_parse(y)
   local ax, ay = bint_abs(x), bint_abs(y)
   local ix, iy = tobint(ax), tobint(ay)
   local quot, rema
@@ -1301,6 +1349,8 @@ function bint.tdivmod(x, y)
     assert(not (bint_eq(x, BINT_MININTEGER) and bint_isminusone(y)), 'division overflow')
     quot, rema = bint_udivmod(ix, iy)
   else
+    -- take absolutes as floats, because the absolute of a minimum integer wraps around
+    ax, ay = math_abs(bint_tonumber(x) + 0.0), math_abs(bint_tonumber(y) + 0.0)
     quot, rema = ax // ay, ax % ay
   end
   local isxneg, isyneg = bint_isneg(x), bint_isneg(y)
@@ -1319,7 +1369,7 @@ local bint_tdivmod = bint.tdivmod
 -- @param x The numerator, a bint or lua number.
 -- @param y The denominator, a bint or lua number.
 -- @return The quotient, a bint or lua number.
--- @raise Asserts on attempt to divide by zero or on division overflow.
+-- @raise Asserts on attempt to divide an integer by zero or on division overflow.
 function bint.tdiv(x, y)
   return (bint_tdivmod(x, y))
 end
@@ -1330,7 +1380,7 @@ end
 -- @param x The numerator, a bint or lua number.
 -- @param y The denominator, a bint or lua number.
 -- @return The remainder, a bint or lua number.
--- @raise Asserts on attempt to divide by zero or on division overflow.
+-- @raise Asserts on attempt to divide an integer by zero or on division overflow.
 function bint.tmod(x, y)
   local _, rema = bint_tdivmod(x, y)
   return rema
@@ -1341,7 +1391,7 @@ end
 -- @param x The numerator, a bint or lua number.
 -- @param y The denominator, a bint or lua number.
 -- @return The quotient following the remainder, both bint or lua number.
--- @raise Asserts on attempt to divide by zero.
+-- @raise Asserts on attempt to divide an integer by zero.
 -- @see bint.__idiv
 -- @see bint.__mod
 function bint.idivmod(x, y)
@@ -1363,9 +1413,9 @@ function bint.idivmod(x, y)
         quot:_dec()
         -- adjust the remainder
         if isnumeneg and not isdenoneg then
-          rema:_unm():_add(y)
+          rema:_unm():_add(iy)
         elseif isdenoneg and not isnumeneg then
-          rema:_add(y)
+          rema:_sub(iy)
         end
       end
     elseif isnumeneg then
@@ -1385,7 +1435,7 @@ local bint_idivmod = bint.idivmod
 -- @param x The numerator, a bint or lua number.
 -- @param y The denominator, a bint or lua number.
 -- @return The quotient, a bint or lua number.
--- @raise Asserts on attempt to divide by zero.
+-- @raise Asserts on attempt to divide an integer by zero.
 function bint.__idiv(x, y)
   local ix, iy = tobint(x), tobint(y)
   if ix and iy then
@@ -1405,7 +1455,7 @@ function bint.__idiv(x, y)
         quot:_dec()
       end
     end
-    return quot, rema
+    return quot
   end
   return bint_tonumber(x) // bint_tonumber(y)
 end
@@ -1425,7 +1475,7 @@ end
 -- @param x The numerator, a bint or lua number.
 -- @param y The denominator, a bint or lua number.
 -- @return The remainder, a bint or lua number.
--- @raise Asserts on attempt to divide by zero.
+-- @raise Asserts on attempt to divide an integer by zero.
 function bint.__mod(x, y)
   local _, rema = bint_idivmod(x, y)
   return rema
@@ -1440,14 +1490,13 @@ end
 -- @see bint.__pow
 -- @see bint.upowmod
 function bint.ipow(x, y)
-  y = bint_assert_convert(y)
+  x, y = bint_new(x),  bint_new(y)
   if y:iszero() then
     return bint_one()
   elseif y:isone() then
-    return bint_new(x)
+    return x
   end
   -- compute exponentiation by squaring
-  x, y = bint_new(x),  bint_new(y)
   local z = bint_one()
   repeat
     if y:iseven() then
@@ -1472,20 +1521,32 @@ end
 -- @see bint.ipow
 function bint.upowmod(x, y, m)
   m = bint_assert_convert(m)
+  x, y = bint_new(x),  bint_new(y)
   if m:isone() then
     return bint_zero()
   end
-  x, y = bint_new(x),  bint_new(y)
+  if bint.ult(bint_one() << (BINT_BITS // 2), m) then
+    -- intermediate products could wrap around, compute using twice the bits
+    local wide = newmodule(BINT_BITS * 2, BINT_WORDBITS)
+    local wx, wy, wm = wide.zero(), wide.zero(), wide.zero()
+    for i=1,BINT_SIZE do
+      wx[i], wy[i], wm[i] = x[i], y[i], m[i]
+    end
+    -- the result is less than the modulus, thus its high words are zeros
+    return setmetatable({table_unpack(wide.upowmod(wx, wy, wm), 1, BINT_SIZE)}, bint)
+  end
   local z = bint_one()
   x = bint_umod(x, m)
-  while not y:iszero() do
+  while true do
     if y:isodd() then
       z = bint_umod(z*x, m)
     end
     y:_shrone()
+    if y:iszero() then
+      return z
+    end
     x = bint_umod(x*x, m)
   end
-  return z
 end
 
 --- Perform numeric power between two numbers considering bints.
@@ -1620,8 +1681,7 @@ function bint:_bnot()
 end
 
 --- Bitwise NOT a bint.
--- @param x An integer to perform bitwise NOT.
--- @raise Asserts in case inputs are not convertible to integers.
+-- @param x A bint to perform bitwise NOT.
 function bint.__bnot(x)
   local y = setmetatable({}, bint)
   for i=1,BINT_SIZE do
@@ -1678,7 +1738,7 @@ end
 -- @param y Right value to compare, a bint or lua number.
 -- @see bint.ult
 function bint.__lt(x, y)
-  local ix, iy = tobint(x), tobint(y)
+  local ix, iy = tobint(x) or bint_fromfloat(x), tobint(y) or bint_fromfloat(y)
   if ix and iy then
     local xneg = ix[BINT_SIZE] & BINT_WORDMSB ~= 0
     local yneg = iy[BINT_SIZE] & BINT_WORDMSB ~= 0
@@ -1693,7 +1753,7 @@ function bint.__lt(x, y)
     end
     return xneg and not yneg
   end
-  return bint_tonumber(x) < bint_tonumber(y)
+  return bint_tocomparable(ix or x, y) < bint_tocomparable(iy or y, x)
 end
 
 --- Compare if number x is less or equal than y considering bints and signs.
@@ -1701,7 +1761,7 @@ end
 -- @param y Right value to compare, a bint or lua number.
 -- @see bint.ule
 function bint.__le(x, y)
-  local ix, iy = tobint(x), tobint(y)
+  local ix, iy = tobint(x) or bint_fromfloat(x), tobint(y) or bint_fromfloat(y)
   if ix and iy then
     local xneg = ix[BINT_SIZE] & BINT_WORDMSB ~= 0
     local yneg = iy[BINT_SIZE] & BINT_WORDMSB ~= 0
@@ -1716,7 +1776,7 @@ function bint.__le(x, y)
     end
     return xneg and not yneg
   end
-  return bint_tonumber(x) <= bint_tonumber(y)
+  return bint_tocomparable(ix or x, y) <= bint_tocomparable(iy or y, x)
 end
 
 --- Convert a bint to a string on base 10.
@@ -1745,7 +1805,7 @@ return newmodule
 --[[
 The MIT License (MIT)
 
-Copyright (c) 2020-2024 Eduardo Bart (https://github.com/edubart)
+Copyright (c) 2020-2026 Eduardo Bart (https://github.com/edubart)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

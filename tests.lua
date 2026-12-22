@@ -103,6 +103,12 @@ local function test(bits, wordbits)
     assert(tostring(bint.frombase('9223372036854775807')) == '9223372036854775807')
     assert(tostring(bint.frombase('-9223372036854775808')) == '-9223372036854775808')
     assert(bint.frombase('AAAAAAAAAAAAAAAAAAA') == nil)
+    assert(bint.frombase('ff', '16') == bint(255) and bint(255):tobase('16') == 'ff')
+    assert(bint.frombase('10', false) == bint(10) and bint(10):tobase(false) == '10')
+    for _,base in ipairs{true, 'a', '2.5', 0.0/0.0, math.huge} do
+      assert(bint.frombase('10', base) == nil and bint(10):tobase(base) == nil)
+    end
+    assert(bint.frombase('ABCDEFABCDEFABCDEFABCDEF', 16) == bint.frombase('abcdefabcdefabcdefabcdef', 16))
     assert(bint.frombase('AAAAAAAAAAAAAAAAAAA_') == nil)
 
     assert(bint.fromstring(1) == nil)
@@ -176,6 +182,78 @@ local function test(bits, wordbits)
     assert(bint.min(bint(3), 2.5) == 2.5)
     assert(bint.min(3.5, bint(2)) == bint(2))
 
+    do -- max/min return a new reference
+      local x = bint(5)
+      bint.max(x, 2.5):_inc()
+      bint.min(x, 9.5):_inc()
+      assert(x == bint(5))
+    end
+
+    -- eq is consistent with le for floats outside lua integer range
+    if bits <= 128 then
+      assert(bint.eq(bint.mininteger(), -2.0^(bits-1)) == true)
+      assert(bint.eq(-2.0^(bits-1), bint.mininteger()) == true)
+      assert(bint.eq(bint.mininteger(), 2.0^(bits-1)) == false)
+      assert(bint.eq(bint.maxinteger(), 2.0^(bits-1)) == false)
+      assert(bint.maxinteger() < 2.0^(bits-1) and (2.0^(bits-1) <= bint.maxinteger()) == false)
+    end
+    assert(bint.eq(bint(1), 0.0/0.0) == false)
+    assert(bint.eq(bint(1), nil) == false)
+    assert(bint.eq(nil, bint(1)) == false)
+    assert(bint.eq('a', 'b') == false)
+    assert(bint.eq('0b1', nil) == false)
+    assert(bint.eq('0b1', 'a') == false)
+
+    -- comparisons with floats are exact
+    for _,s in ipairs{1, -1} do
+      local e = math.min(bits-2, 100)
+      local f, i = s * 2.0^e, s * (bint(1) << e)
+      assert(bint.eq(i, f) and i <= f and i >= f and (i < f) == false and (i > f) == false)
+      assert(not bint.eq(i+1, f) and i+1 > f and f < i+1 and (i+1 <= f) == false and (f >= i+1) == false)
+      assert(not bint.eq(i-1, f) and i-1 < f and f > i-1 and (i-1 >= f) == false and (f <= i-1) == false)
+    end
+
+    for _,e in ipairs{32, 52, 62} do -- the fraction is preserved only when the float has enough precision
+      local i, f = (bint(1) << e) + 1, 2.0^e + 0.5
+      assert(i > f and (i <= f) == false and bint.max(i, f) == i)
+      assert(-i < -f and (-i >= -f) == false and bint.min(-i, -f) == -i)
+    end
+    if bits > 64 then -- strings that are not convertible to a bint are compared as lua numbers
+      local x = bint(1) << (bits-2)
+      for _,s in ipairs{'1e20', (' %d '):format(math.maxinteger)} do
+        assert(x > s and (x <= s) == false and bint.max(s, x) == x)
+      end
+      for _,s in ipairs{'-1e20', (' %d '):format(math.mininteger)} do
+        assert(-x < s and (-x >= s) == false and bint.min(s, -x) == -x)
+      end
+      x = (bint(1) << 64) + 1
+      assert(x <= '18446744073709551617.5' and (x > '18446744073709551617.5') == false)
+      assert(x <= ' 18446744073709551617 ' and x >= ' 18446744073709551617 ')
+    end
+
+    -- bwrap expects an integer number of bits
+    assert(not pcall(bint.bwrap, 1, bits + 0.5))
+    assert(bint.bwrap(-1, bint.maxinteger()) == bint(-1))
+
+    -- new asserts on values not convertible to a bint
+    assert(not pcall(bint.new, true))
+    assert(not pcall(bint.new, {}))
+    assert(not pcall(bint.new, require 'bint'(bits*2, wordbits)(1)))
+
+    do -- values of other types or bints of other sizes are never equal
+      local x, y = bint(1), require 'bint'(bits*2, wordbits)(1)
+      assert(x ~= y and y ~= x)
+      assert(x ~= y + (y << bits) and y + (y << bits) ~= x)
+      local t = {}
+      for i=1,#x do t[i] = x[i] end
+      assert(x ~= t and t ~= x)
+    end
+
+    -- no extra fields after converting from bytes
+    assert(#bint.fromle('\x01') == #bint.one())
+    assert(#bint.frombe('\x01') == #bint.one())
+    assert(#bint.one() == bits // (wordbits or #string.pack('j', 0) * 4)) -- word size is preserved
+
     if bits > 96 then
       assert((bint(1) << 96):tonumber() > 1e28)
       assert((-(bint(1) << 96)):tonumber() < -1e28)
@@ -232,7 +310,15 @@ local function test(bits, wordbits)
     assert_eq(bint.frombase('ff', 10), nil)
     assert_eq(bint.frombase('x', 37), nil)
     assert_eq(bint.frombase('', 10), nil)
+    assert_eq(bint.frombase('1', 2.5), nil)
+    assert_eq(bint.frombase(' 12'), nil)
+    assert_eq(bint.frombase('12\n'), nil)
+    assert_eq(bint.frombase(' '..('1'):rep(30)), nil)
+    assert_eq(bint.frombase(('2'):rep(60), 7.0), bint.frombase(('2'):rep(60), 7))
 
+    assert(not pcall(bint.floor, 2.0^64))
+    assert(not pcall(bint.ceil, 2.0^64))
+    assert_eq(bint.trunc(2.0^64), nil)
     assert_eq(bint.trunc(nil), nil)
     assert_eq(bint.trunc(1.5):tointeger(), 1)
     assert_eq(bint.trunc(-1.5):tointeger(), -1)
@@ -267,6 +353,8 @@ local function test(bits, wordbits)
     assert_eq(bint.tobase(8, 7), '11')
     assert_eq(bint.tobase(1, 37), nil)
     assert_eq(bint.tobase(1.5, 10), nil)
+    assert_eq(bint.tobase(5, 2.5), nil)
+    assert_eq(bint.tobase(bint.maxinteger(), 7.0), bint.tobase(bint.maxinteger(), 7))
     assert_eq(bint.tobase(0xff, 16, true), 'ff')
     assert_eq(bint.tobase(-0xff, 16, false), '-ff')
     if bits == 64 then
@@ -422,9 +510,11 @@ local function test(bits, wordbits)
       assert_eq((bint(x) >> y):tointeger(), x >> y)
     end
     local function test_brol(x, y)
+      y = y % 64
       assert_eq(bint(x):brol(y):tointeger(), (x << y) | (x >> (64 - y)))
     end
     local function test_bror(x, y)
+      y = y % 64
       assert_eq(bint(x):bror(y):tointeger(), (x >> y) | (x << (64 - y)))
     end
     local function test_shlone(x)
@@ -513,12 +603,51 @@ local function test(bits, wordbits)
     test_ops(1048576, 100)
     assert_eq(bint(1) << math.mininteger, bint(0))
     assert_eq(bint(1) >> math.mininteger, bint(0))
-    assert_eq(bint.brol(1, math.mininteger), bint(1))
-    assert_eq(bint.bror(1, math.mininteger), bint(1))
+    assert_eq(bint.brol(1, math.mininteger), bint(1) << (math.mininteger % bits))
+    assert_eq(bint.bror(1, math.mininteger), bint(1) << (-(math.mininteger % bits) % bits))
     assert_eq(bint.brol(1, -1), bint.mininteger())
     assert_eq(bint.bror(1, 1), bint.mininteger())
     assert_eq(bint.brol(bint.mininteger(), 1), bint(1))
     assert_eq(bint.bror(bint.mininteger(), -1), bint(1))
+
+    -- rotations wrap around the number of bits
+    for _,y in ipairs{bits, -bits, 2*bits, -2*bits} do
+      assert_eq(bint.brol(3, y), bint(3))
+      assert_eq(bint.bror(3, y), bint(3))
+      assert_eq(bint.brol(bint.mininteger(), y+1), bint(1))
+      assert_eq(bint.bror(1, y+1), bint.mininteger())
+    end
+    assert_eq(bint.brol(1, bint.mininteger()), bint(1) << (bint.mininteger() % bits))
+    assert_eq(bint.bror(1, bint.mininteger()), bint(1) << (-(bint.mininteger() % bits) % bits))
+
+    -- rotations assert on counts without integer representation
+    for _,y in ipairs{0.5, -1e-20, 2.0^64, '100000000000000000001'} do
+      assert(not pcall(bint.brol, 1, y))
+      assert(not pcall(bint.bror, 1, y))
+    end
+
+    do -- rotations return a new reference
+      local x = bint(5)
+      bint.brol(x, 0):_inc()
+      bint.bror(x, 0):_inc()
+      assert_eq(x, bint(5))
+    end
+
+    -- shifts by a bint do not wrap around the shift count
+    for _,y in ipairs{bint.maxinteger(), bint.mininteger(), bint(math.maxinteger),
+                      bint(math.mininteger), bint(bits), bint(-bits)} do
+      assert_eq(bint(7) << y, bint(0))
+      assert_eq(bint(7) >> y, bint(0))
+    end
+    assert_eq(bint(1) << bint(bits-1), bint.mininteger())
+    assert_eq(bint(8) << bint(-3), bint(1))
+
+    do -- right shift by words, up to all words
+      local size = #bint(0)
+      assert_eq(bint.mininteger():_shrwords(size-1), bint.mininteger() >> (bits - bits//size))
+      assert_eq(bint(-1):_shrwords(size), bint(0))
+      assert_eq(bint(-1):_shrwords(size+1), bint(0))
+    end
   end
 
   do -- pow
@@ -699,6 +828,10 @@ local function test(bits, wordbits)
     test_ops(0xc19076, 0x31ffd4)
   end
 
+  do -- __idiv returns only the quotient
+    assert_eq(select('#', bint.__idiv(-7, 3)), 1)
+  end
+
   do --tdivmod
     assert_eq(bint.tdiv( 7,  3  ):tointeger(),  2)
     assert_eq(bint.tdiv(-7,  3  ):tointeger(), -2)
@@ -722,19 +855,73 @@ local function test(bits, wordbits)
     assert_eqf(bint.tdiv(-7.5, 2.2), -3.0) assert_eqf(bint.tmod(-7.5, 2.2), -0.9)
     assert_eqf(bint.tdiv(7.5, -2.2), -3.0) assert_eqf(bint.tmod(7.5, -2.2), 0.9)
     assert_eqf(bint.tdiv(-7.5, -2.2), 3.0) assert_eqf(bint.tmod(-7.5, -2.2), -0.9)
+
+    -- strings
+    assert_eq(bint.tdiv('-10', 3):tointeger(), -3) assert_eq(bint.tmod('-10', 3):tointeger(), -1)
+    assert_eq(bint.tdiv(10, '-3'):tointeger(), -3) assert_eq(bint.tmod(10, '-3'):tointeger(), 1)
+    assert_eqf(bint.tdiv('-7.5', '2.2'), -3.0) assert_eqf(bint.tmod('-7.5', '2.2'), -0.9)
+    assert(select(2, pcall(bint.tdiv, bint.mininteger(), '-1')):find('division overflow'))
+
+    -- minimum integer mixed with floats
+    if bits == 64 then
+      local x, fx = bint.mininteger(), -2.0^63
+      assert_eq(bint.tdiv(x, 2.5), -(-fx // 2.5))
+      assert_eq(bint.tmod(x, 2.5), math.fmod(fx, 2.5))
+      assert_eq(bint.tmod(2.5, x), 2.5)
+    end
   end
 
   do -- upowmod
     assert_eq(bint.upowmod(65, 17, 3233):tointeger(), 2790)
     assert_eq(bint.upowmod(2790, 413, 3233):tointeger(), 65)
     assert_eq(bint.upowmod(2790, 413, 1):tointeger(), 0)
+    assert_eq(bint.upowmod(2790, 0, 3233):tointeger(), 1)
+
+    -- arguments are validated even when the result does not depend on them
+    assert(not pcall(bint.ipow, 1.5, 0))
+    assert(not pcall(bint.upowmod, 1.5, 2, 1))
+    assert(not pcall(bint.upowmod, 2, 1.5, 1))
+
+    -- modulus using more than half of the bits
+    local half = bint(1) << (bits // 2)
+    for _,m in ipairs{half-1, half, half+1, bint.maxinteger(), bint.mininteger(), bint(-1)} do
+      assert_eq(bint.upowmod(m-1, 2, m), bint(1))
+      assert_eq(bint.upowmod(m-1, 3, m), m-1)
+    end
   end
 end
+
+-- arguments are validated even when there is a memoized module
+require 'bint'(256, 16)
+assert(not pcall(require 'bint', 255, 80))
+assert(select(2, pcall(require 'bint', 256, 0)):find('wordbits must be at least 8'))
+assert(not pcall(require 'bint', 1 << (#string.pack('j', 0) * 8 - 2), 1 << (#string.pack('j', 0) * 8 - 2)))
+
+-- arguments can be integral floats
+assert(require 'bint'(192.0, 16.0).tole(1, true) == '\x01')
+assert(math.type(require 'bint'(192, 16).bits) == 'integer')
+assert(require 'bint'(320.0, 16.0).bror(1, math.maxinteger) == require 'bint'(320, 16).bror(1, math.maxinteger % 320))
 
 test(64)
 test(64, 16)
 test(64, 8)
 test(72, 8)
+test(72, 9)
+test(96, 12)
 test(128)
 test(160)
 test(256)
+
+do -- infinity is not equal to integers that overflow when converted to a float
+  local bint = require 'bint'(2048)
+  local min, max = bint.mininteger(), bint.maxinteger()
+  assert(not bint.eq(max, math.huge) and max < math.huge and (math.huge <= max) == false)
+  assert(not bint.eq(-math.huge, min) and min > -math.huge and -math.huge < min)
+end
+
+do -- bit counts that overflow lua integers of 32 bits
+  local bint = require 'bint'(24576)
+  assert(bint.brol(1, bint(1) << 31) == bint.brol(1, 8192))
+  bint = require 'bint'(65536)
+  assert((bint(1) << (bint(1) << 32)):iszero())
+end

@@ -22,7 +22,7 @@ local N = bint('0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd03641
 
 -- Curve parameters
 local A = bint(0)
-local B = bint(7)
+-- local B = bint(7)
 
 -- Curve point class
 local CurvePoint = setmetatable({_secp256k1 = true}, {__call = function(mt, a) return setmetatable(a, mt) end})
@@ -39,7 +39,7 @@ local G = CurvePoint{
 
 -- Checks if points in the curve are equal.
 function CurvePoint.__eq(a, b)
-    return a.x == b.x and bint.eq(b.y, b.y)
+    return a.x == b.x and bint.eq(a.y, b.y)
 end
 
 -- Convert a curve point to a string.
@@ -105,6 +105,9 @@ do -- Tests some curve operations
     assert((G*3):valid())
     assert(G*2 == G+G)
     assert(G*3 == G+G+G)
+    local negG = CurvePoint{x=G.x, y=P-G.y}
+    assert(G ~= negG)
+    assert(G+negG == O)
 end
 
 do -- Test encrypt and decrypt

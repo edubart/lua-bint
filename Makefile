@@ -16,7 +16,7 @@ docs:
 
 coverage:
 	rm -f *.out
-	lua -lluacov tests.lua
+	$(LUA) -lluacov tests.lua
 	luacov
 
 clean:

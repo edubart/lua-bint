@@ -23,7 +23,7 @@ The main design goal of this library is to be small, correct, self contained and
 resources while retaining acceptable performance and feature completeness.
 
 The library is designed to follow recent Lua integer semantics, this means that
-integer overflow warps around,
+integer overflow wraps around,
 signed integers are implemented using two-complement arithmetic rules,
 integer division operations rounds towards minus infinity,
 any mixed operations with float numbers promotes the value to a float,
